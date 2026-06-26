@@ -1,0 +1,385 @@
+# Data Sources
+
+This document covers the three live data sources the agents query — Microsoft Graph API, Azure Log Analytics, and Microsoft Sentinel — plus the LOCAL_MODE fixture data that replaces all three during local development.
+
+---
+
+## Microsoft Graph API
+
+**Client:** `backend/src/clients/graph_client.py`
+**Tool functions:** `backend/src/tools/graph_tools.py`
+**SDK:** `msgraph-sdk` >= 1.5.0, `msgraph-core` for `PageIterator`
+
+### Authentication
+
+`GraphClient` uses `ClientSecretCredential` from `azure-identity`:
+
+```python
+from azure.identity import ClientSecretCredential
+from msgraph import GraphServiceClient
+
+credential = ClientSecretCredential(
+    tenant_id=settings.AZURE_TENANT_ID,
+    client_id=settings.AZURE_CLIENT_ID,
+    client_secret=settings.AZURE_CLIENT_SECRET.get_secret_value(),
+)
+self._graph = GraphServiceClient(
+    credentials=credential,
+    scopes=["https://graph.microsoft.com/.default"],
+)
+```
+
+This requires a service principal (the backend app registration) with the following **application permissions** (not delegated — this runs without a signed-in user):
+
+| Permission | Used By |
+|---|---|
+| `AuditLog.Read.All` | `get_signin_logs()`, `get_audit_logs()` |
+| `IdentityRiskyUser.Read.All` | `get_risky_users()` |
+
+These must be granted by an Entra ID administrator and consented at the tenant level.
+
+### Endpoints and Pagination
+
+**Sign-in logs**
+
+```
+GET /auditLogs/signIns
+  ?$filter=createdDateTime ge {start} and createdDateTime le {end}
+         [and userPrincipalName eq '{upn}']
+  &$top=50
+```
+
+Results are paginated. `GraphClient.get_signin_logs()` uses `PageIterator` from `msgraph-core` to follow `@odata.nextLink` tokens automatically:
+
+```python
+page_iterator = PageIterator(
+    response=result,
+    request_adapter=self._graph.request_adapter,
+    callback=_page_callback,
+)
+await page_iterator.iterate()
+```
+
+The `_page_callback` is called for each page; it appends items to a list and returns `True` to continue. OData metadata fields (`@odata.*` and internal `_*` keys) are stripped by `_strip_odata()` before returning.
+
+**Risky users (Identity Protection)**
+
+```
+GET /identityProtection/riskyUsers
+  ?$filter=riskLevel eq 'high'
+  &$top=100
+```
+
+No pagination implemented (top=100 is sufficient for most tenants). Returns users with `riskLevel`, `riskState`, and `riskLastUpdatedDateTime`.
+
+**Directory audit logs**
+
+```
+GET /auditLogs/directoryAudits
+  ?$filter=activityDateTime ge {start} and activityDateTime le {end}
+         [and category eq '{category}']
+  &$top=50
+```
+
+`get_privilege_audit_logs()` calls this three times — for categories `"RoleManagement"`, `"ApplicationManagement"`, and `"Policy"` — and merges the results. Pagination is handled by `PageIterator` as above.
+
+### Rate Limits
+
+Microsoft Graph enforces throttling at the service level. The SDK handles `429 Too Many Requests` responses with automatic retry. For typical SOC workloads (investigations, not bulk exports) this is not a practical concern. If you need to export large volumes of sign-in logs, consider using the Log Analytics workspace instead of the Graph API directly.
+
+### KQL Equivalents for Sign-in Logs
+
+If sign-in diagnostic settings have been configured to route to a Log Analytics workspace, the same data is available via the `SigninLogs` table in KQL and can be queried through `safe_query_signin_logs()`. The Graph API and Log Analytics are alternative paths to the same underlying data; the Graph API is used when an exact time range and optional UPN filter are needed, while Log Analytics is used for more complex aggregations (detection patterns).
+
+---
+
+## Azure Log Analytics
+
+**Client:** `backend/src/clients/log_analytics_client.py`
+**Tool functions:** `backend/src/tools/log_analytics_tools.py`
+**SDK:** `azure-monitor-query` >= 1.4.0, async variant
+
+### Authentication
+
+Uses `DefaultAzureCredential`, which will pick up:
+- Service principal credentials (via `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_SECRET` env vars)
+- Managed identity (when running on Azure Container Apps)
+- Azure CLI login (during local dev, if not in LOCAL_MODE)
+
+The service principal or managed identity needs the **Log Analytics Reader** role on the workspace (resource or resource group scope).
+
+### Query Interface
+
+`LogAnalyticsClient.query(kql, timespan)` is the single method:
+
+```python
+result = await self._client.query_workspace(
+    workspace_id=self._workspace_id,
+    query=kql,
+    timespan=timespan,
+)
+if result.status == LogsQueryStatus.SUCCESS:
+    table = result.tables[0]
+    return [dict(zip(table.columns, row)) for row in table.rows]
+raise RuntimeError(f"Log Analytics query failed: {result.partial_error}")
+```
+
+`LogsQueryStatus.PARTIAL` raises `RuntimeError`; the tool functions do not attempt partial result handling.
+
+### KQL Injection Guard
+
+`safe_query_signin_logs()` accepts a user-supplied WHERE clause fragment. The `_guard_kql()` function blocks three patterns:
+
+```python
+_BLOCKED_KQL_PATTERNS = ["union", "externaldata", "materialize"]
+```
+
+- `union` can join additional tables or external data sources.
+- `externaldata` can read data from a URL.
+- `materialize` can be used to cache cross-workspace data.
+
+The guard checks for these substrings (case-insensitive) in the WHERE fragment. If matched, it raises `ValueError` before the query is constructed:
+
+```python
+def _guard_kql(fragment: str) -> None:
+    lower = fragment.lower()
+    for pattern in _BLOCKED_KQL_PATTERNS:
+        if pattern in lower:
+            raise ValueError(f"KQL fragment contains blocked operator: {pattern}")
+```
+
+Only the WHERE clause is accepted from the agent — the full query template is hardcoded in the tool function:
+
+```kql
+SigninLogs
+| where TimeGenerated >= ago({hours_back}h)
+| where {where_clause}
+| project TimeGenerated, UserPrincipalName, IPAddress, Location, ResultType, ...
+| order by TimeGenerated desc
+| limit 100
+```
+
+The `project` operator limits which columns are returned, preventing the agent from reading columns not intended for it (such as authentication tokens or refresh tokens, if they were present).
+
+**What the guard does not cover:** The guard does not protect against all KQL injection vectors. A sophisticated WHERE clause could use string concatenation to embed operators, or use table-valued functions not in the blocklist. For a higher-security deployment, the WHERE clause should be further restricted to known-safe patterns (e.g., only allow equality comparisons on `UserPrincipalName` and `IPAddress`).
+
+### KQL Examples for Each Detection Scenario
+
+**Impossible Travel**
+```kql
+SigninLogs
+| where TimeGenerated >= ago(24h)
+| where UserPrincipalName == "alice@contoso.com"
+| project TimeGenerated, UserPrincipalName, IPAddress, Location
+| order by TimeGenerated asc
+```
+Post-process the results to compare locations within the same 60-minute window.
+
+**Brute Force**
+```kql
+SigninLogs
+| where TimeGenerated >= ago(24h)
+| where ResultType != 0
+| summarize FailureCount=count() by UserPrincipalName, bin(TimeGenerated, 1h)
+| where FailureCount > 10
+| order by FailureCount desc
+```
+
+**Password Spray**
+```kql
+SigninLogs
+| where TimeGenerated >= ago(24h)
+| where ResultType != 0
+| summarize DistinctUsers=dcount(UserPrincipalName), Failures=count() by IPAddress, bin(TimeGenerated, 1h)
+| where DistinctUsers > 5
+| order by DistinctUsers desc
+```
+
+**MFA Fatigue (used by `query_mfa_events()`)**
+```kql
+SigninLogs
+| where TimeGenerated >= ago(24h)
+| where AuthenticationRequirement == "singleFactorAuthentication"
+  or (AuthenticationRequirement == "multiFactorAuthentication"
+      and AuthenticationDetails has "MFA denied")
+| summarize AttemptCount=count(), Users=make_set(UserPrincipalName, 20)
+    by bin(TimeGenerated, 1h), IPAddress
+| where AttemptCount > 3
+| order by AttemptCount desc
+```
+
+**Security Alerts**
+```kql
+SecurityAlert
+| where TimeGenerated >= ago(24h)
+| where AlertSeverity == "High"
+| project TimeGenerated, AlertName, AlertSeverity, Description, Entities, RemediationSteps
+| order by TimeGenerated desc
+| limit 50
+```
+
+### Workspace Setup
+
+Entra ID sign-in logs must be routed to your Log Analytics workspace. In the Azure portal:
+1. Navigate to Entra ID > Monitoring > Diagnostic settings.
+2. Add a diagnostic setting.
+3. Check: `SignInLogs`, `AuditLogs`, `RiskyUsers`, `UserRiskEvents`.
+4. Set destination to your Log Analytics workspace.
+
+Allow up to 15 minutes for logs to appear after enabling the setting. Retention is configurable (default 30 days in Log Analytics; hot tier).
+
+---
+
+## Microsoft Sentinel
+
+**Client:** `backend/src/clients/sentinel_client.py`
+**Tool functions:** `backend/src/tools/sentinel_tools.py`
+**HTTP client:** `httpx.AsyncClient` (no async Sentinel management SDK)
+
+### Why httpx Instead of the Management SDK
+
+The `azure-mgmt-securityinsight` SDK (version >= 2.0.0) provides a synchronous client only. The async variant does not exist in the GA release. Rather than wrapping every SDK call with `asyncio.to_thread`, `SentinelClient` calls the ARM REST API directly using `httpx.AsyncClient`. This is the same API the SDK calls; the only difference is that we manage HTTP details ourselves.
+
+### Authentication
+
+`DefaultAzureCredential` acquires an ARM-scoped bearer token:
+
+```python
+token = await asyncio.to_thread(
+    self._credential.get_token,
+    "https://management.azure.com/.default",
+)
+```
+
+The `get_token()` call is synchronous, so it is wrapped in `asyncio.to_thread`. The token is fetched per-request (the credential handles caching and refresh internally).
+
+The service principal or managed identity needs the **Microsoft Sentinel Reader** role on the Sentinel workspace resource.
+
+### Base URL and API Version
+
+```
+https://management.azure.com/subscriptions/{subscription_id}
+  /resourceGroups/{resource_group}
+  /providers/Microsoft.OperationalInsights/workspaces/{workspace_name}
+  /providers/Microsoft.SecurityInsights
+```
+
+API version: `2023-02-01` (hardcoded in `sentinel_client.py` as `_API_VERSION`).
+
+### Endpoints Used
+
+**List incidents**
+```
+GET {base_url}/incidents
+  ?api-version=2023-02-01
+  &$top=50
+  [&$filter=properties/severity eq '{severity}']
+```
+
+Returns `{ "value": [...] }`. Each incident has `id`, `name`, and `properties` (title, severity, status, description, createdTimeUtc).
+
+**Get single incident**
+```
+GET {base_url}/incidents/{incident_id}
+  ?api-version=2023-02-01
+```
+
+**List threat intelligence indicators**
+```
+GET {base_url}/threatIntelligence/main/indicators
+  ?api-version=2023-02-01
+  &$filter=contains(properties/displayName,'{keyword}')
+```
+
+Returns `{ "value": [...] }`. Each indicator has `id`, `properties` (displayName, indicatorType, value, confidence, threatTypes).
+
+### Sentinel Workspace Requirements
+
+Microsoft Sentinel must be enabled on the Log Analytics workspace:
+1. In the Azure portal, navigate to the workspace.
+2. Enable Microsoft Sentinel (this installs the Sentinel solution on the workspace).
+3. Configure data connectors: at minimum, **Entra ID** (sign-in logs, audit logs) and **Microsoft Defender for Cloud** (security alerts).
+4. Threat intelligence requires a TI platform connector or manual indicator upload.
+
+---
+
+## LOCAL_MODE Fixture Data
+
+When `LOCAL_MODE=true`, every client method returns static fixture data instead of contacting Azure. This enables frontend development, integration testing, and demos without any Azure credentials.
+
+### What Each Client Returns
+
+**`GraphClient` (`src/clients/graph_client.py`)**
+
+- `get_signin_logs()`: 3 sign-in events — alice from Lagos (success, SFA), alice from New York (success, MFA), bob from London (failure, error 50126). These are designed to trigger the Impossible Travel and Brute Force detectors.
+- `get_risky_users()`: alice and carol flagged as `riskLevel: "high"`, `riskState: "atRisk"`.
+- `get_audit_logs()`: 1 event — `admin@contoso.com` added someone to the Global Administrator role.
+
+**`LogAnalyticsClient` (`src/clients/log_analytics_client.py`)**
+
+Returns the same 3 fixture rows regardless of the KQL query:
+- alice sign-in with `singleFactorAuthentication` and `ConditionalAccessStatus: "notApplied"`
+- bob sign-in failure with errorCode 50126
+- A `SecurityAlert` row: "Brute Force Attack", High severity
+
+**`SentinelClient` (`src/clients/sentinel_client.py`)**
+
+- Incidents: 3 fixtures matching the sign-in patterns (Impossible Travel, Brute Force, MFA Fatigue)
+- Threat indicators: 1 fixture — IP `203.0.113.42` flagged as known malicious with confidence 85
+
+**SSE Stream (`src/streaming/sse_router.py`)**
+
+When `local_mode=True`, `stream_agent_run()` replays 8 pre-canned events with 150 ms delays:
+
+```
+agent_transfer  { from: "OrchestratorAgent", to: "TriageAgent" }
+tool_call       { tool: "query_security_alerts", args: { severity: "High", hours_back: 24 } }
+tool_result     { tool: "query_security_alerts", result_summary: "Found 3 high-severity alerts" }
+agent_message   { text: "Analyzing the 3 alerts..." }
+agent_transfer  { from: "TriageAgent", to: "ThreatIntelAgent" }
+tool_call       { tool: "get_risky_users_summary", args: {} }
+tool_result     { tool: "get_risky_users_summary", result_summary: "2 high-risk users identified" }
+done            { response: "<full Markdown report with findings table>" }
+```
+
+This simulates a real agent run end-to-end including agent transfers, tool calls, streaming text, and a final findings report with a Markdown table.
+
+### Extending Fixture Data
+
+To add a new fixture scenario:
+1. Add fixture records to the appropriate `_FIXTURE_*` list in the relevant client file.
+2. If testing a new SSE event sequence, extend the `events` list in `_fixture_sse_stream()` in `sse_router.py`.
+3. Run `docker-compose up` — changes to the mounted `backend/src` volume are picked up automatically by Uvicorn's `--reload`.
+
+---
+
+## Adding a New Data Source
+
+Follow the pattern used by the three existing clients:
+
+1. **Create a client class** in `backend/src/clients/{service}_client.py`:
+   - Accept `Settings` in `__init__`
+   - Check `settings.LOCAL_MODE` and return fixture data when true
+   - Implement async public methods that return `list[dict]`
+
+2. **Add required settings** to `src/config.py`:
+   ```python
+   MY_SERVICE_ENDPOINT: str = ""
+   MY_SERVICE_API_KEY: SecretStr = SecretStr("")
+   ```
+
+3. **Add to `.env.example`** with placeholder values.
+
+4. **Create tool functions** in `backend/src/tools/{service}_tools.py`:
+   - Use a module-level `_client` variable injected by an `init_{service}_tools(client)` function
+   - Return Markdown-formatted strings
+   - Apply input guards where user-supplied values are interpolated into queries
+
+5. **Wire at startup** in `src/main.py`:
+   ```python
+   my_client = MyServiceClient(settings)
+   # in lifespan():
+   init_my_service_tools(my_client)
+   ```
+
+6. **Register with an agent** in `registry.py` by adding the tool functions to the appropriate `_tools` list.
