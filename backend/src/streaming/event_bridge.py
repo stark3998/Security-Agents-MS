@@ -6,6 +6,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal
 
+# Imported at module level (with a fallback) so the value can be patched in
+# tests; ``None`` when the SDK is absent (e.g. LOCAL_MODE), in which case
+# ``translate`` short-circuits — the LOCAL_MODE fixture stream never calls it.
+try:
+    from azure.ai.agents.models import AgentStreamEvent  # type: ignore[import-untyped]
+except ImportError:  # pragma: no cover - SDK not installed
+    AgentStreamEvent = None  # type: ignore[assignment]
+
 
 @dataclass
 class AppSSEEvent:
@@ -20,10 +28,7 @@ def translate(event_type: Any, event_data: Any) -> AppSSEEvent | None:
 
     Returns ``None`` for events that have no meaningful frontend representation.
     """
-    # Import here to avoid hard dependency when running in LOCAL_MODE
-    try:
-        from azure.ai.agents.models import AgentStreamEvent  # type: ignore[import-untyped]
-    except ImportError:
+    if AgentStreamEvent is None:
         return None
 
     # ------------------------------------------------------------------
@@ -37,9 +42,17 @@ def translate(event_type: Any, event_data: Any) -> AppSSEEvent | None:
             func = getattr(tc, "function", None)
             tool_name: str = getattr(func, "name", "") if func else ""
             if "agent" in tool_name.lower():
-                # This is a routing call to a sub-agent
+                # This is a routing call to a sub-agent. Build a CamelCase display
+                # name with no stray spaces (e.g. call_ai_runtime_agent ->
+                # "AIRuntimeAgent", call_threat_intel_agent -> "ThreatIntelAgent").
                 parts = tool_name.replace("call_", "").replace("_agent", "")
-                to_name = parts.replace("_", " ").title() + "Agent"
+                to_name = (
+                    "".join(
+                        "AI" if p.lower() == "ai" else p.capitalize()
+                        for p in parts.split("_")
+                    )
+                    + "Agent"
+                )
                 return AppSSEEvent(
                     type="agent_transfer",
                     payload={"from": "OrchestratorAgent", "to": to_name},

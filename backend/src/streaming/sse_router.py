@@ -10,6 +10,7 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 from .event_bridge import AppSSEEvent, translate
+from .fixtures import select_fixture_scenario
 
 logger = logging.getLogger(__name__)
 
@@ -19,14 +20,15 @@ async def stream_agent_run(
     thread_id: str | None,
     orchestrator_id: str | None,
     local_mode: bool = False,
+    user_message: str = "",
 ) -> AsyncGenerator[str, None]:
     """Yield SSE-formatted strings from an agent run.
 
-    In ``local_mode`` replays a canned fixture stream so the frontend works
-    without Azure credentials.
+    In ``local_mode`` replays a canned fixture stream (selected by *user_message*)
+    so the frontend works without Azure credentials.
     """
     if local_mode:
-        async for chunk in _fixture_sse_stream():
+        async for chunk in _fixture_sse_stream(user_message):
             yield chunk
         return
 
@@ -58,56 +60,13 @@ async def stream_agent_run(
     yield "event: done\ndata: {}\n\n"
 
 
-async def _fixture_sse_stream() -> AsyncGenerator[str, None]:
-    """Yield fixture SSE events for LOCAL_MODE development."""
-    events = [
-        ("agent_transfer", {"from": "OrchestratorAgent", "to": "TriageAgent"}),
-        (
-            "tool_call",
-            {
-                "tool": "query_security_alerts",
-                "args": {"severity": "High", "hours_back": 24},
-            },
-        ),
-        (
-            "tool_result",
-            {
-                "tool": "query_security_alerts",
-                "result_summary": "Found 3 high-severity alerts",
-            },
-        ),
-        ("agent_message", {"text": "Analyzing the 3 alerts..."}),
-        ("agent_transfer", {"from": "TriageAgent", "to": "ThreatIntelAgent"}),
-        ("tool_call", {"tool": "get_risky_users_summary", "args": {}}),
-        (
-            "tool_result",
-            {
-                "tool": "get_risky_users_summary",
-                "result_summary": "2 high-risk users identified",
-            },
-        ),
-        (
-            "done",
-            {
-                "response": (
-                    "## Executive Summary\n\n"
-                    "I analyzed sign-in events from the past 24 hours and identified 3 high-severity "
-                    "security findings in your Entra ID environment. Two users show signs of account "
-                    "compromise and require immediate investigation.\n\n"
-                    "## Findings\n\n"
-                    "| Alert ID | Severity | Description | Affected User | Verdict |\n"
-                    "|---|---|---|---|---|\n"
-                    "| a1b2c3 | High | Impossible Travel | user@contoso.com | True Positive |\n"
-                    "| d4e5f6 | High | Brute Force Attempt | admin@contoso.com | True Positive |\n"
-                    "| g7h8i9 | Medium | MFA Fatigue | user2@contoso.com | Requires Investigation |\n\n"
-                    "## Recommended Actions\n\n"
-                    "1. Revoke active sessions for user@contoso.com — REQUIRES HUMAN APPROVAL\n"
-                    "2. Reset credentials for admin@contoso.com — REQUIRES HUMAN APPROVAL\n"
-                    "3. Review MFA policy for user2@contoso.com — REQUIRES HUMAN APPROVAL"
-                )
-            },
-        ),
-    ]
+async def _fixture_sse_stream(user_message: str = "") -> AsyncGenerator[str, None]:
+    """Yield fixture SSE events for LOCAL_MODE development.
+
+    The scenario is chosen from *user_message* keywords (see
+    :func:`fixtures.select_fixture_scenario`).
+    """
+    events = select_fixture_scenario(user_message)
     for event_type, payload in events:
         yield f"event: {event_type}\ndata: {json.dumps(payload)}\n\n"
         await asyncio.sleep(0.15)  # small delay to simulate real streaming

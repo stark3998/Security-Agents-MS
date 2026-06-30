@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the internals: how a user message travels from the browser to five Foundry agents and back as a live SSE stream, how threads and agents are created and destroyed, how JWT validation works, and the design choices that make async and sync code cooperate.
+This document describes the internals: how a user message travels from the browser to seven Foundry agents and back as a live SSE stream, how threads and agents are created and destroyed, how JWT validation works, how the multi-signal correlation flow runs, and the design choices that make async and sync code cooperate.
 
 ---
 
@@ -168,7 +168,54 @@ The same pattern applies to `SentinelClient._get_token()`: `DefaultAzureCredenti
 | `THREAD_MESSAGE_DELTA` | `agent_message` | Partial text delta from streaming message |
 | `THREAD_MESSAGE_COMPLETED` | `done` | Final complete message text |
 
-The bridge classifies routing vs. data tool calls by checking whether the function name contains the substring `"agent"`. This works because routing tools are named `call_triage_agent`, `call_threat_intel_agent`, etc., while data tools are named `safe_query_signin_logs`, `get_risky_users_summary`, etc.
+The bridge classifies routing vs. data tool calls by checking whether the function name contains the substring `"agent"`. This works because routing tools are named `call_triage_agent`, `call_ai_runtime_agent`, `call_correlation_agent`, `call_threat_intel_agent`, etc., while data tools are named `safe_query_signin_logs`, `detect_prompt_injection`, `correlate_threat_intel_ip`, etc. The new v2 detection tools (`detect_*`, `correlate_*`) do not contain `"agent"`, so they correctly surface as `tool_call` / `tool_result` events, not transfers.
+
+---
+
+## Correlation Flow
+
+The v2 multi-signal correlation and AI-runtime detection runs as a sub-flow inside the same SSE pipeline. The Orchestrator routes to the AIRuntimeAgent and/or CorrelationAgent, which run deterministic rule tools instead of free-form queries.
+
+```
+OrchestratorAgent
+  -> call_ai_runtime_agent(task)      [AI-runtime threats]
+       AIRuntimeAgent runs detect_* rule-tools (AITD-001/002/003/005/006)
+  -> call_correlation_agent(task)     [cross-signal fusion]
+       CorrelationAgent runs correlate_* rule-tools (AITD-004/007/008/009)
+
+Each rule-tool (in ai_runtime_tools.py / correlation_tools.py):
+  1. Builds a hardcoded SINGLE-TABLE KQL template per signal arm
+       AppGenAIContent | where ... | project ... | limit 200
+       AzureDiagnostics | where ... | project ... | limit 200
+       SigninLogs       | where ... | project ... | limit 200
+       (+ Defender XDR Advanced Hunting calls via DefenderClient)
+  2. Runs each arm independently (LogAnalyticsClient.query / DefenderClient)
+  3. Correlates, counts, and thresholds in PYTHON
+       - join on user / IP / entity / SHA-256 prompt hash
+       - compare against the rule threshold and window
+  4. Emits one or more CorrelationFinding -> format_findings() Markdown
+```
+
+Why correlate in Python rather than in KQL:
+
+- Single-table templates keep the KQL guard model simple — no `join` / `union` across agent-supplied input (see [security.md](security.md)).
+- The same correlation logic runs identically in `LOCAL_MODE` (table-aware fixtures) and against a real workspace.
+- Per-arm independence is what makes graceful degradation possible.
+
+### Preview-table degradation
+
+Some signal arms read projected/preview tables (`ASimAgentEventLogs`, `AADAgentRiskEvents`) that are not yet GA. Each rule tool probes availability before querying:
+
+```python
+async def _preview_rows(table, kql, hours_back):
+    if not _preview_enabled:            # AI_RUNTIME_PREVIEW_TABLES_ENABLED
+        return [], False
+    if not await _la_client.table_exists(table):
+        return [], False
+    return await _query(kql, hours_back), True
+```
+
+When `available` is `False`, the rule tool skips that arm, sets `CorrelationFinding.degraded = True`, caps confidence at Medium (`_confidence()`), and appends a human-readable caveat to `data_caveats`. The detection still fires on its GA arms if the threshold is met. See [detections.md](detections.md) for the per-rule degradation contract.
 
 ---
 
@@ -186,6 +233,8 @@ Process start
      init_graph_tools(graph_client)
      init_log_analytics_tools(log_analytics_client)
      init_sentinel_tools(sentinel_client)
+     init_ai_runtime_tools(log_analytics_client, defender_client, preview_enabled)
+     init_correlation_tools(log_analytics_client, defender_client, preview_enabled)
      await agent_registry.initialize()
 
        -> _create_agent("triage", triage_tools)
@@ -198,11 +247,14 @@ Process start
             _agent_ids["triage"] = agent.id
 
        -> _create_agent("threat_intel", threat_intel_tools)
+       -> _create_agent("correlation", correlation_tools)
+       -> _create_agent("ai_runtime", ai_runtime_tools)
        -> _create_agent("remediation", [])
        -> _create_agent("quality", [])
 
-       -> _build_routing_tools(triage_id, threat_id, remediation_id, quality_id)
-            # Returns 4 closures that capture the agent IDs
+       -> _build_routing_tools(triage_id, threat_id, correlation_id,
+                               ai_runtime_id, remediation_id, quality_id)
+            # Returns 6 closures that capture the agent IDs
             # The closures are the Orchestrator's registered tools
 
        -> _create_agent("orchestrator", routing_tools)
@@ -217,7 +269,7 @@ Process start
      await log_analytics_client.close()
 ```
 
-The Orchestrator's routing tools are closures over `triage_id`, `threat_id`, etc. These IDs are assigned at startup and remain stable for the process lifetime. Each sub-agent call creates a new, short-lived Foundry thread; threads are not deleted because v1 has no thread cleanup policy.
+The Orchestrator's routing tools are closures over `triage_id`, `threat_id`, `correlation_id`, `ai_runtime_id`, etc. These IDs are assigned at startup and remain stable for the process lifetime. Each sub-agent call creates a new, short-lived Foundry thread; threads are not deleted because v1 has no thread cleanup policy.
 
 ---
 

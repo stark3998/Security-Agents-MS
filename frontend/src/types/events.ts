@@ -47,6 +47,6 @@ export interface Message {
 
 export interface TrackedItem {
   id: string;
-  type: "Alert" | "Case" | "IP";
+  type: "Alert" | "Case" | "IP" | "Model" | "Agent" | "Prompt-Hash" | "Session" | "User";
   value: string;
 }

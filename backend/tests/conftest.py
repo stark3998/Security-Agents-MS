@@ -116,13 +116,82 @@ def mock_log_analytics_client():
 @pytest.fixture
 def local_app_client(local_settings):
     """Sync TestClient for the FastAPI app running in LOCAL_MODE."""
-    # Patch all Azure SDK instantiations so imports don't fail
+    # Patch all Azure SDK instantiations so imports don't fail. These classes are
+    # imported lazily inside each client's __init__, so they are not module-level
+    # attributes — create=True lets patch install them without raising.
     with (
-        patch("src.clients.foundry_client.AgentsClient", MagicMock()),
-        patch("src.clients.graph_client.GraphServiceClient", MagicMock()),
-        patch("src.clients.log_analytics_client.LogsQueryClient", MagicMock()),
+        patch("src.clients.foundry_client.AgentsClient", MagicMock(), create=True),
+        patch("src.clients.graph_client.GraphServiceClient", MagicMock(), create=True),
+        patch("src.clients.log_analytics_client.LogsQueryClient", MagicMock(), create=True),
         patch("src.main.get_settings", return_value=local_settings),
     ):
         from src.main import app
         with TestClient(app, raise_server_exceptions=True) as client:
             yield client
+
+
+# ---------------------------------------------------------------------------
+# Table-aware Log Analytics + Defender mocks for correlation / AI-runtime tools
+# ---------------------------------------------------------------------------
+
+
+def _build_table_aware_mock(preview_enabled: bool):
+    """Return an AsyncMock LogAnalyticsClient that serves table-aware fixtures
+    and records every ``query`` call (so tests can assert on the issued KQL)."""
+    from src.clients import log_analytics_client as lac
+
+    client = AsyncMock()
+
+    async def _query(kql, _timespan):
+        table = lac._detect_table(kql)
+        if table in lac._PREVIEW_TABLES and not preview_enabled:
+            return []
+        if table in lac._PREVIEW_TABLES:
+            return lac._FIXTURES_BY_TABLE.get(table, [])
+        return lac._FIXTURES_BY_TABLE.get(table, lac._FIXTURE_ROWS)
+
+    async def _table_exists(table):
+        if table in lac._PREVIEW_TABLES:
+            return preview_enabled
+        return table in lac._FIXTURES_BY_TABLE
+
+    client.query.side_effect = _query
+    client.table_exists.side_effect = _table_exists
+    return client
+
+
+@pytest.fixture
+def mock_table_aware_log_analytics_client():
+    """LogAnalyticsClient mock with preview tables available."""
+    return _build_table_aware_mock(preview_enabled=True)
+
+
+@pytest.fixture
+def mock_log_analytics_client_no_preview():
+    """LogAnalyticsClient mock with projected/preview tables unavailable."""
+    return _build_table_aware_mock(preview_enabled=False)
+
+
+@pytest.fixture
+def mock_defender_client():
+    """DefenderClient mock serving the LOCAL_MODE Defender-for-AI fixtures."""
+    from src.clients import defender_client as dc
+
+    client = AsyncMock()
+
+    async def _alerts(category=None):
+        alerts = dc._FIXTURE_AI_ALERTS
+        if category:
+            alerts = [a for a in alerts if a["Category"].lower() == category.lower()]
+        return alerts
+
+    async def _evidence(alert_id):
+        return dc._FIXTURE_ALERT_EVIDENCE.get(alert_id, [])
+
+    async def _ti(value=None):
+        return [i for i in dc._FIXTURE_TI_INDICATORS if i["IsActive"]]
+
+    client.list_ai_security_alerts.side_effect = _alerts
+    client.get_alert_evidence.side_effect = _evidence
+    client.list_threat_intel_indicators.side_effect = _ti
+    return client

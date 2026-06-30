@@ -1,6 +1,8 @@
 # Agent Guide
 
-This document covers each of the five agents in detail: their purpose, registered tools, decision logic, output format, and when they hand off. It also explains how to add a new agent and the reasoning behind the prompt structures.
+This document covers each of the seven agents in detail: their purpose, registered tools, decision logic, output format, and when they hand off. It also explains how to add a new agent and the reasoning behind the prompt structures.
+
+The v2 fleet adds two specialist agents — **AIRuntimeAgent** (AI-runtime threat detection) and **CorrelationAgent** (cross-signal correlation) — alongside the original Orchestrator, Triage, ThreatIntel, Remediation, and Quality agents. Both new agents run deterministic rule tools that emit MITRE ATLAS / OWASP LLM / NIST AI RMF / IR-playbook tags which must be preserved verbatim downstream. See [detections.md](detections.md) for the rule catalog.
 
 ---
 
@@ -15,6 +17,8 @@ This document covers each of the five agents in detail: their purpose, registere
 | Tool (function name) | What it does |
 |---|---|
 | `call_triage_agent(task: str)` | Creates a Foundry thread for TriageAgent, posts `task`, runs to completion, returns the final agent message text |
+| `call_ai_runtime_agent(task: str)` | Same pattern, targets AIRuntimeAgent (AI-runtime threat detection) |
+| `call_correlation_agent(task: str)` | Same pattern, targets CorrelationAgent (cross-signal correlation) |
 | `call_threat_intel_agent(task: str)` | Same pattern, targets ThreatIntelAgent |
 | `call_remediation_agent(task: str)` | Same pattern, targets RemediationAgent |
 | `call_quality_agent(task: str)` | Same pattern, targets QualityAgent |
@@ -29,7 +33,18 @@ The Orchestrator's prompt specifies explicit routing rules:
 "pull alerts", "hunt alerts", "check for threats"
   -> TriageAgent first, then ThreatIntelAgent, then QualityAgent
 
-"investigate [alert/case/IP]"
+"prompt injection", "jailbreak", "content safety", "AI cost/rate abuse",
+"malicious model", "hunt AI threats"
+  -> AIRuntimeAgent
+
+"correlate", "cross-signal", "compromised account", "threat-intel IP",
+"anomalous AI source IP"
+  -> CorrelationAgent
+
+"correlate all signals" / "run all AI detections"
+  -> AIRuntimeAgent, then CorrelationAgent, then QualityAgent
+
+"investigate [alert/case/IP/model/prompt-hash]"
   -> TriageAgent (with target), then ThreatIntelAgent
 
 "remediation for..." or "what should I do about..."
@@ -39,7 +54,9 @@ The Orchestrator's prompt specifies explicit routing rules:
   -> QualityAgent only
 ```
 
-For a full investigation request, the pipeline is: `Triage → ThreatIntel → Remediation → Quality`. For targeted queries, the Orchestrator may skip some agents.
+For a full identity investigation, the pipeline is: `Triage → ThreatIntel → Remediation → Quality`. For an AI-runtime investigation, the pipeline is typically `AIRuntime → Correlation → ThreatIntel → Remediation → Quality`. For targeted queries, the Orchestrator may skip some agents.
+
+The Orchestrator must preserve the MITRE ATLAS / OWASP LLM / NIST AI RMF / IR-playbook tags emitted by the AIRuntime and Correlation sub-agents verbatim — never inventing or dropping technique IDs.
 
 ### Output Format
 
@@ -51,9 +68,9 @@ The Orchestrator synthesises all sub-agent responses into a single Markdown repo
 
 ## Findings
 
-| Alert ID | Severity | Description | Affected User/Host | Verdict |
-|---|---|---|---|---|
-| ... | ... | ... | ... | ... |
+| Rule ID | Severity | Description | Affected Entity | MITRE ATLAS | OWASP LLM | IR Playbook | Verdict |
+|---|---|---|---|---|---|---|---|
+| ... | ... | ... | ... | ... | ... | ... | ... |
 
 ## Recommended Actions
 1. Action item — REQUIRES HUMAN APPROVAL
@@ -81,6 +98,9 @@ The Orchestrator calls sub-agents synchronously (one at a time, passing output a
 | `query_security_alerts(severity?, hours_back?)` | Log Analytics `SecurityAlert` table | Markdown table: TimeGenerated, AlertName, AlertSeverity, Description, Entities, RemediationSteps (max 50 rows) |
 | `query_mfa_events(hours_back?)` | Log Analytics `SigninLogs` table | Markdown table: summarised by IP and hour, showing AttemptCount and affected Users |
 | `get_privilege_audit_logs(start_iso, end_iso)` | Microsoft Graph `GET /auditLogs/directoryAudits` for categories: RoleManagement, ApplicationManagement, Policy | Markdown table: Time, Action, Category, Actor, Target, Result |
+| `query_genai_content(content_flag?, hours_back?)` | Log Analytics `AppGenAIContent` table | Markdown table of GenAI interactions (UserId, AgentName, DeploymentName, ContentSafetyFlag, ClientIP) — single-signal enhancer shared with AIRuntimeAgent |
+| `query_azure_diagnostics(status_code?, hours_back?)` | Log Analytics `AzureDiagnostics` (Cognitive Services) | Markdown table of AI resource logs (httpStatusCode_d, statusReason, CallerIPAddress, identity_claim_upn_s) — shared enhancer |
+| `query_apim_logs(status_code?, hours_back?)` | Log Analytics `ApiManagementGatewayLogs` | Markdown table of APIM gateway logs (ApiId, CallerIpAddress, ResponseCode, Url) — shared enhancer |
 
 ### Decision Logic
 
@@ -117,7 +137,98 @@ The prompt includes specific detection patterns with query hints:
 
 ### Handoff Conditions
 
-TriageAgent returns its Markdown table to the Orchestrator. The Orchestrator passes this output (as the `task` string) to ThreatIntelAgent.
+TriageAgent returns its Markdown table to the Orchestrator. The Orchestrator passes this output (as the `task` string) to ThreatIntelAgent. When the triage surfaces AI-runtime indicators (GenAI content flags, Cognitive Services 4xx/429, APIM throttling), the Orchestrator routes next to the AIRuntimeAgent for deep detection.
+
+---
+
+## AIRuntimeAgent
+
+**Prompt file:** `backend/src/prompts/ai_runtime.md`
+
+**Purpose:** Detects threats against generative-AI workloads (Azure OpenAI / Foundry agents / Copilot Studio) — prompt injection, jailbreaks, content-safety abuse, AI cost/rate abuse, coordinated prompt campaigns, and malicious or unsanctioned models. Owns rules `AITD-001`, `AITD-002`, `AITD-003`, `AITD-005`, and `AITD-006` (see [detections.md](detections.md)).
+
+### Registered Tools
+
+| Tool | Rule | What It Fuses |
+|---|---|---|
+| `detect_prompt_injection(hours_back?)` | AITD-001 | `AppGenAIContent` + `ASimAgentEventLogs`* + Defender `SecurityAlert` (PromptInjection); fires at >=3 signals in 10m |
+| `detect_content_safety_burst(hours_back?)` | AITD-002 | `AzureDiagnostics` (content_filter 4xx) + `AppGenAIContent` flags + `ASimAgentEventLogs`*; fires at >=3 in 1h |
+| `detect_rate_limit_cost_abuse(hours_back?)` | AITD-003 | `AzureDiagnostics` (429) + `ApiManagementGatewayLogs` (429) per caller; fires at >=5 per caller |
+| `detect_coordinated_prompt_attack(hours_back?)` | AITD-005 | `AppGenAIContent` grouped by SHA-256 `PromptHash`; fires at >=3 services OR >=5 agents |
+| `detect_malicious_ai_model(hours_back?)` | AITD-006 | Defender `SecurityAlert` (MaliciousModel) + `AlertEvidence` (file hash) + `AADAgentRiskEvents`*; fires on any alert |
+| `query_genai_content`, `query_azure_diagnostics`, `query_apim_logs` | — | Single-signal readers for pivoting (shared with TriageAgent) |
+
+`*` = projected/preview table; the arm degrades gracefully when not GA.
+
+### Decision Logic
+
+From `ai_runtime.md`:
+
+1. Pick the rule-tool(s) matching the request. For a broad "hunt AI threats", run all five `detect_*` tools.
+2. Reason across results and pivot: if `detect_prompt_injection` fires, also run `detect_coordinated_prompt_attack` to check for a campaign; if `detect_malicious_ai_model` fires, pull the model file hash from its evidence.
+3. Use the single-signal readers (`query_genai_content`, `query_azure_diagnostics`, `query_apim_logs`) to gather supporting evidence for triage.
+
+Each rule tool runs single-table KQL per signal arm and correlates/thresholds in Python, so behaviour is identical in `LOCAL_MODE` and against a real workspace.
+
+### Tagging Discipline
+
+Each rule-tool returns a structured `CorrelationFinding` carrying **MITRE ATLAS**, **OWASP LLM**, **NIST AI RMF**, severity, and IR-playbook tags. The agent must:
+
+- Preserve those tags **verbatim** — never invent or alter technique IDs.
+- When a finding is marked `degraded` (a preview signal such as `ASimAgentEventLogs` was skipped), state that explicitly and lower confidence accordingly (capped at Medium).
+- Keep every remediation action marked `"— REQUIRES HUMAN APPROVAL"` (advisory only).
+
+### Output Format
+
+A Markdown findings table — `Rule | Fired | Severity | Entity | MITRE ATLAS | OWASP LLM | IR Playbook | Evidence` — followed by the per-finding detail rendered by `format_findings()`. Time references use ISO 8601.
+
+### Handoff Conditions
+
+Returns its findings to the Orchestrator, which typically routes next to the CorrelationAgent to fuse the AI-runtime findings with identity and Defender signals.
+
+---
+
+## CorrelationAgent
+
+**Prompt file:** `backend/src/prompts/correlation.md`
+
+**Purpose:** Fuses signals across identity (Entra ID sign-ins), AI runtime telemetry (Azure Diagnostics / App Insights), Defender XDR alerts, and threat intelligence to surface multi-domain threats that no single source reveals. Owns rules `AITD-004`, `AITD-007`, `AITD-008`, and `AITD-009` (see [detections.md](detections.md)).
+
+### Registered Tools
+
+| Tool | Rule | What It Fuses |
+|---|---|---|
+| `correlate_anomalous_source_ip(user_upn?, hours_back?)` | AITD-004 | `AzureDiagnostics` caller IPs vs a 7d `SigninLogs` baseline + sign-in risk; fires on any new IP |
+| `correlate_compromised_account(hours_back?)` | AITD-007 | AI-service failures (`AzureDiagnostics` + `ASimAgentEventLogs`*) + `SigninLogs` failed sign-ins; fires on AI failure AND >=3 failed sign-ins |
+| `correlate_app_telemetry_defender(hours_back?)` | AITD-008 | `AppGenAIContent` + `AppTraces` entities confirmed by a Defender `SecurityAlert` for the same entity |
+| `correlate_threat_intel_ip(hours_back?)` | AITD-009 | active `ThreatIntelIndicators` IPs matched against `AzureDiagnostics` + `AppTraces` caller IPs |
+| `safe_query_signin_logs`, `query_security_alerts` | — | Pivots into identity logs and platform alerts |
+
+`*` = projected/preview table; the arm degrades gracefully when not GA.
+
+### Decision Logic
+
+From `correlation.md`:
+
+1. Run the correlation tool(s) matching the request; for "correlate all signals", run all four.
+2. Always state which signals were fused and the join key (user, IP, entity, or prompt hash).
+3. Chain detections: a `correlate_threat_intel_ip` hit → run `correlate_anomalous_source_ip` for that user → confirm with `correlate_app_telemetry_defender`.
+
+### Tagging Discipline
+
+Each tool returns structured findings with **MITRE ATLAS**, **OWASP LLM**, **NIST AI RMF**, severity, confidence, and IR-playbook tags. The agent must:
+
+- Preserve them **verbatim** — never invent technique IDs.
+- If a finding is degraded (a preview signal such as `ASimAgentEventLogs` was unavailable), say so and lower confidence (capped at Medium).
+- Keep remediation guidance advisory only — every action marked `"— REQUIRES HUMAN APPROVAL"`.
+
+### Output Format
+
+A Markdown findings table — `Rule | Signals Fused | Entity | Severity | MITRE ATLAS | OWASP LLM | IR Playbook | Verdict` — followed by the per-finding detail rendered by `format_findings()`. Time references use ISO 8601.
+
+### Handoff Conditions
+
+Returns the correlated findings to the Orchestrator, which passes them to ThreatIntelAgent for enrichment, then RemediationAgent and QualityAgent.
 
 ---
 
@@ -134,6 +245,7 @@ TriageAgent returns its Markdown table to the Orchestrator. The Orchestrator pas
 | `get_risky_users_summary()` | Microsoft Graph `GET /identityProtection/riskyUsers?$filter=riskLevel eq 'high'` | Markdown table: User, Risk Level, Risk State, Last Updated |
 | `get_threat_intel_indicators(keyword: str)` | Sentinel REST API `GET /threatIntelligence/main/indicators?$filter=contains(displayName,'{keyword}')` | Markdown table: Display Name, Type, Value, Confidence, Threat Types |
 | `list_open_incidents(severity?)` | Sentinel REST API `GET /incidents` | Markdown table: Incident ID, Title, Severity, Status, Created, Description (truncated to 120 chars) |
+| `query_threat_intel_indicators_table(indicator_type?, days_back?)` | Log Analytics `ThreatIntelIndicators` table | Markdown table: TimeGenerated, ObservableType, ObservableValue, ConfidenceScore, ThreatType, SourceSystem (active indicators only) |
 
 ### Decision Logic
 

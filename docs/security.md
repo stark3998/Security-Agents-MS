@@ -134,6 +134,87 @@ For a higher-assurance deployment, the WHERE clause should be replaced with a st
 
 The full KQL query template is hardcoded in the tool function. The `project` operator limits the columns returned, and `limit 100` prevents resource exhaustion.
 
+### Correlation Guard Model (v2 detection tools)
+
+The v2 detection tools (`ai_runtime_tools.py`, `correlation_tools.py`) take a
+stricter approach than `safe_query_signin_logs`: they **never accept a raw KQL
+fragment**. Their guard model has four parts.
+
+**1. Hardcoded single-table templates.** Every detection KQL is a fixed
+single-table template authored in code (`AppGenAIContent | where … | project … |
+limit …`, `AzureDiagnostics | where … | project …`, etc.). The agent cannot
+supply table names, operators, or column lists — only the narrow parameters below.
+
+**2. Narrow parameters, allow-list sanitised.** The only agent-controlled values
+are `user` (UPN), `ip`, `sha256`, `status`, `keyword`, and `hours_back`. String
+values are validated by `_sanitize_literal(value, kind)` in `formatting.py` before
+interpolation. It rejects any value containing a forbidden character
+(`' " ; | \ newline carriage-return backtick`) and enforces a per-kind allow-list:
+
+```python
+_LITERAL_PATTERNS = {
+    "upn":     r"^[A-Za-z0-9._%+\-@]+$",
+    "sha256":  r"^[A-Fa-f0-9]{64}$",
+    "status":  r"^\d{3}$",
+    "generic": r"^[A-Za-z0-9._\-:/@ ]{1,128}$",
+}
+```
+
+The `ip` kind is validated with `ipaddress.ip_address()`. A failed allow-list
+raises `ValueError` (matching the `_guard_kql` raise style), so a malformed value
+never reaches the query string. Numeric `status` values are additionally cast via
+`int()` before interpolation.
+
+**3. Window caps.** Every tool clamps the lookback with
+`_clamp_hours(hours_back) = max(1, min(hours_back, 168))`, so a caller cannot
+request an unbounded or excessive time range (168h = 7d). The TI reader caps days
+at 30.
+
+**4. `project` + `limit` discipline.** Each template ends with an explicit
+`project` (whitelisting the returned columns) and a `limit` (200 for detection
+arms, 100 for single-signal readers), preventing column over-exposure and resource
+exhaustion.
+
+**`join` / `leftanti` vs. blocked operators.** Because the detection tools build
+their own templates, they may use `join` and `leftanti` where the *author* writes
+them — these are not exposed to agent input. The dangerous cross-source operators
+`union`, `externaldata`, and `materialize` remain blocked by `_guard_kql` on the
+one tool that still accepts an agent WHERE fragment (`safe_query_signin_logs`). In
+short: author-controlled `join`/`leftanti` is allowed; agent-controlled
+`union`/`externaldata`/`materialize` is not.
+
+---
+
+## AI-Runtime Threat Model
+
+The v2 detections defend the generative-AI runtime itself (Azure OpenAI / Foundry
+agents / Copilot Studio). Each rule maps a concrete threat to recognised industry
+controls — MITRE ATLAS, OWASP LLM Top 10, and NIST AI RMF — so findings are
+defensible and traceable. The full catalog is in [detections.md](detections.md);
+the threat-to-control mapping is summarised here.
+
+| Threat | MITRE ATLAS | OWASP LLM | NIST AI RMF | Rule ID |
+|---|---|---|---|---|
+| Prompt injection / jailbreak | AML.T0051, AML.T0054 | LLM01 | MEASURE 2.6, MANAGE 4.1 | AITD-001 |
+| Content-safety filter abuse / data leakage | — | LLM01, LLM02 | MEASURE 2.7 | AITD-002 |
+| AI cost / rate-limit abuse (wallet attack) | AML.T0034 | — | MANAGE 2.1 | AITD-003 |
+| Anomalous source IP for AI user | AML.T0024 | — | MEASURE 2.7 | AITD-004 |
+| Coordinated prompt attack | AML.T0051 | LLM01 | MEASURE 2.6 | AITD-005 |
+| Malicious / unsanctioned AI model | AML.T0020, AML.T0010 | LLM05 | MAP 1.1, MANAGE 4.1 | AITD-006 |
+| Compromised account (AI + identity) | — | LLM06 | MANAGE 4.1 | AITD-007 |
+| App telemetry × Defender confirmation | (from alert) | — | MEASURE 2.6, MANAGE 4.1 | AITD-008 |
+| Threat-intel IP contacting AI endpoint | AML.T0024 | — | MEASURE 2.7, MANAGE 2.1 | AITD-009 |
+
+Canonical references: MITRE ATLAS (<https://atlas.mitre.org>), OWASP LLM Top 10
+(<https://genai.owasp.org/llm-top-10/>), NIST AI RMF
+(<https://www.nist.gov/itl/ai-risk-management-framework>).
+
+These tags originate in the rule tools and flow unmodified through the
+AIRuntimeAgent, CorrelationAgent, and Orchestrator prompts (all three enforce
+"preserve technique IDs verbatim"). Findings sourced partly from projected/preview
+tables are marked `degraded` with confidence capped at Medium, so an analyst can
+tell a fully-corroborated detection from a partially-corroborated one.
+
 ---
 
 ## Read-Only Enforcement

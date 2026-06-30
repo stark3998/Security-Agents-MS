@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from .agents.registry import AgentRegistry
+from .clients.defender_client import DefenderClient
 from .clients.foundry_client import FoundryClient
 from .clients.graph_client import GraphClient
 from .clients.log_analytics_client import LogAnalyticsClient
@@ -18,6 +19,8 @@ from .clients.sentinel_client import SentinelClient
 from .config import Settings, get_settings
 from .routers import chat as chat_module
 from .routers.chat import router as chat_router
+from .tools.ai_runtime_tools import init_ai_runtime_tools
+from .tools.correlation_tools import init_correlation_tools
 from .tools.graph_tools import init_graph_tools
 from .tools.log_analytics_tools import init_log_analytics_tools
 from .tools.sentinel_tools import init_sentinel_tools
@@ -42,6 +45,7 @@ foundry_client = FoundryClient(settings)
 graph_client = GraphClient(settings)
 log_analytics_client = LogAnalyticsClient(settings)
 sentinel_client = SentinelClient(settings)
+defender_client = DefenderClient(settings)
 agent_registry = AgentRegistry(foundry_client, settings)
 
 
@@ -59,6 +63,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     init_graph_tools(graph_client)
     init_log_analytics_tools(log_analytics_client)
     init_sentinel_tools(sentinel_client)
+    init_ai_runtime_tools(
+        log_analytics_client,
+        defender_client,
+        preview_enabled=settings.AI_RUNTIME_PREVIEW_TABLES_ENABLED,
+    )
+    init_correlation_tools(
+        log_analytics_client,
+        defender_client,
+        preview_enabled=settings.AI_RUNTIME_PREVIEW_TABLES_ENABLED,
+    )
     await agent_registry.initialize()
 
     yield

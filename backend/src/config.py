@@ -33,6 +33,19 @@ class Settings(BaseSettings):
     AZURE_SENTINEL_RESOURCE_GROUP: str = ""
     AZURE_SENTINEL_WORKSPACE_NAME: str = ""
 
+    # Microsoft Defender XDR (Advanced Hunting + AlertEvidence).
+    # The *_CLIENT_ID/SECRET/TENANT_ID fields fall back to the shared AZURE_*
+    # credentials when left blank (a single app registration covers both).
+    AZURE_DEFENDER_TENANT_ID: str = ""
+    AZURE_DEFENDER_CLIENT_ID: str = ""
+    AZURE_DEFENDER_CLIENT_SECRET: SecretStr = SecretStr("")
+    AZURE_DEFENDER_API_BASE: str = "https://api.security.microsoft.com"
+
+    # AI-runtime detections may query projected/preview Log Analytics tables
+    # (ASimAgentEventLogs, AADAgentRiskEvents, AADRiskyAgents) that are not yet
+    # GA. When False, those signal arms are skipped and findings degrade.
+    AI_RUNTIME_PREVIEW_TABLES_ENABLED: bool = True
+
     # JWT audience for Entra ID token validation
     ENTRA_AUDIENCE: str = ""
 

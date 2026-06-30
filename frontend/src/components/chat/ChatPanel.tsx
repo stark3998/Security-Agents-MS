@@ -27,9 +27,27 @@ export function ChatPanel({ messages, isStreaming, onSendMessage }: Props) {
               SecOps Multi-Agent Fleet
             </h1>
             <p className="text-gray-500 max-w-lg">
-              Ask me to hunt for threats, investigate alerts, or analyze Entra ID security events.
-              I&apos;ll coordinate specialist agents to deliver a comprehensive security report.
+              Ask me to hunt for threats across Entra ID, Azure Diagnostics, GenAI
+              telemetry, and Defender — I correlate multiple signals and run
+              AI-runtime threat detection (prompt injection, jailbreak, AI cost
+              abuse, malicious models), tagged to MITRE ATLAS &amp; OWASP LLM.
             </p>
+            <div className="flex flex-wrap gap-2 justify-center mt-4 max-w-lg">
+              {[
+                "Correlate all signals for the last hour and hunt AI threats",
+                "Hunt prompt injection attempts in GenAI traffic for the last hour",
+                "Hunt AI cost and rate-limit abuse in the last hour",
+              ].map((prompt) => (
+                <button
+                  key={prompt}
+                  onClick={() => onSendMessage(prompt)}
+                  disabled={isStreaming}
+                  className="text-xs bg-blue-50 text-blue-700 border border-blue-200 rounded px-2 py-1 hover:bg-blue-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
           </div>
         )}
         {messages.map((msg) => (

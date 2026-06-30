@@ -71,7 +71,9 @@ async def chat(
 
     if settings.LOCAL_MODE:
         return StreamingResponse(
-            stream_agent_run(None, None, None, local_mode=True),
+            stream_agent_run(
+                None, None, None, local_mode=True, user_message=request.message
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )

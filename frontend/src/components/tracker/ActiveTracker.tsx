@@ -40,6 +40,11 @@ export function ActiveTracker({ pins, onAdd, onRemove, onInvestigate }: Props) {
             <option>Alert</option>
             <option>Case</option>
             <option>IP</option>
+            <option>Model</option>
+            <option>Agent</option>
+            <option>Prompt-Hash</option>
+            <option>Session</option>
+            <option>User</option>
           </select>
         </div>
         <div>

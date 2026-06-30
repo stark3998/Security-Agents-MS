@@ -170,7 +170,7 @@ def test_local_mode_bypasses_auth(local_settings):
         return user
 
     user = asyncio.run(_run())
-    assert user.upn == "dev@local"
+    assert user.upn == "dev-user@contoso.com"
 
 
 @pytest.mark.asyncio

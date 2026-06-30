@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -223,6 +223,78 @@ async def test_fixture_stream_done_payload_has_response():
     response = done_payload.get("response", "")
     assert len(response) > 0
     assert "Findings" in response or "Executive Summary" in response
+
+
+# ---------------------------------------------------------------------------
+# New agent routing names + scenario-selectable fixture streams
+# ---------------------------------------------------------------------------
+
+
+def test_translate_correlation_routing_step():
+    from src.streaming.event_bridge import translate
+
+    step = _make_tool_call_step("call_correlation_agent")
+    with patch("src.streaming.event_bridge.AgentStreamEvent", FakeAgentStreamEvent):
+        result = translate(FakeAgentStreamEvent.THREAD_RUN_STEP_CREATED, step)
+
+    assert result is not None
+    assert result.payload["to"] == "CorrelationAgent"
+
+
+def test_translate_airuntime_routing_step():
+    from src.streaming.event_bridge import translate
+
+    step = _make_tool_call_step("call_ai_runtime_agent")
+    with patch("src.streaming.event_bridge.AgentStreamEvent", FakeAgentStreamEvent):
+        result = translate(FakeAgentStreamEvent.THREAD_RUN_STEP_CREATED, step)
+
+    assert result is not None
+    assert result.payload["to"] == "AIRuntimeAgent"
+
+
+async def _collect_scenario(user_message: str):
+    from src.streaming.sse_router import stream_agent_run
+
+    collected = []
+    async for chunk in stream_agent_run(
+        None, None, None, local_mode=True, user_message=user_message
+    ):
+        if not chunk.strip():
+            continue
+        event_type = None
+        data = None
+        for line in chunk.strip().split("\n"):
+            if line.startswith("event: "):
+                event_type = line[7:].strip()
+            if line.startswith("data: "):
+                data = json.loads(line[6:].strip())
+        if event_type:
+            collected.append((event_type, data))
+    return collected
+
+
+@pytest.mark.asyncio
+async def test_full_correlation_includes_new_agent_transfers():
+    collected = await _collect_scenario("correlate all signals and hunt AI threats")
+    transfers = [d.get("to") for t, d in collected if t == "agent_transfer"]
+    assert "AIRuntimeAgent" in transfers
+    assert "CorrelationAgent" in transfers
+
+
+@pytest.mark.asyncio
+async def test_full_correlation_done_mentions_mitre_and_rule_ids():
+    collected = await _collect_scenario("correlate all signals")
+    done = [d for t, d in collected if t == "done"][-1]
+    assert "MITRE ATLAS" in done["response"]
+    assert "AITD-" in done["response"]
+
+
+@pytest.mark.asyncio
+async def test_injection_scenario_routes_to_airuntime_only():
+    collected = await _collect_scenario("hunt prompt injection in GenAI traffic")
+    transfers = [d.get("to") for t, d in collected if t == "agent_transfer"]
+    assert "AIRuntimeAgent" in transfers
+    assert "CorrelationAgent" not in transfers
 
 
 # ---------------------------------------------------------------------------

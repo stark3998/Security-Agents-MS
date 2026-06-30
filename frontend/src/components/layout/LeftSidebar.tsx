@@ -1,6 +1,7 @@
 // src/components/layout/LeftSidebar.tsx
 
 import { DateSearch } from "../sidebar/DateSearch";
+import { AIThreatHunt } from "../sidebar/AIThreatHunt";
 import { TargetedInvestigation } from "../sidebar/TargetedInvestigation";
 import { WorkflowTrace } from "../sidebar/WorkflowTrace";
 import type { TraceStep } from "../../types/events";
@@ -17,6 +18,7 @@ export function LeftSidebar({ workflowTrace, onSendMessage, onClear, isStreaming
     <aside className="w-[280px] border-r border-gray-200 flex flex-col bg-white overflow-hidden">
       <div className="p-4 space-y-5 overflow-y-auto flex-1">
         <DateSearch onSearch={onSendMessage} disabled={isStreaming} />
+        <AIThreatHunt onSearch={onSendMessage} disabled={isStreaming} />
         <TargetedInvestigation onSearch={onSendMessage} disabled={isStreaming} />
       </div>
       <div className="border-t border-gray-200 p-4 flex-none">

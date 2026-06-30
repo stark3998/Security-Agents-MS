@@ -65,7 +65,15 @@ class AgentRegistry:
     In ``LOCAL_MODE`` all agent IDs are synthetic and no SDK calls are made.
     """
 
-    _AGENT_NAMES = ["triage", "threat_intel", "remediation", "quality", "orchestrator"]
+    _AGENT_NAMES = [
+        "triage",
+        "threat_intel",
+        "correlation",
+        "ai_runtime",
+        "remediation",
+        "quality",
+        "orchestrator",
+    ]
 
     def __init__(self, foundry: FoundryClient, settings: Settings) -> None:
         self._foundry = foundry
@@ -99,6 +107,23 @@ class AgentRegistry:
             get_threat_intel_indicators,
             list_open_incidents,
         )
+        from ..tools.ai_runtime_tools import (
+            detect_content_safety_burst,
+            detect_coordinated_prompt_attack,
+            detect_malicious_ai_model,
+            detect_prompt_injection,
+            detect_rate_limit_cost_abuse,
+            query_apim_logs,
+            query_azure_diagnostics,
+            query_genai_content,
+        )
+        from ..tools.correlation_tools import (
+            correlate_anomalous_source_ip,
+            correlate_app_telemetry_defender,
+            correlate_compromised_account,
+            correlate_threat_intel_ip,
+            query_threat_intel_indicators_table,
+        )
 
         triage_tools = [
             get_signin_logs_for_range,
@@ -106,22 +131,51 @@ class AgentRegistry:
             query_security_alerts,
             query_mfa_events,
             get_privilege_audit_logs,
+            query_genai_content,
+            query_azure_diagnostics,
+            query_apim_logs,
         ]
         threat_intel_tools = [
             get_risky_users_summary,
             get_threat_intel_indicators,
             list_open_incidents,
+            query_threat_intel_indicators_table,
+        ]
+        ai_runtime_tools = [
+            detect_prompt_injection,
+            detect_content_safety_burst,
+            detect_rate_limit_cost_abuse,
+            detect_coordinated_prompt_attack,
+            detect_malicious_ai_model,
+            query_genai_content,
+            query_azure_diagnostics,
+            query_apim_logs,
+        ]
+        correlation_tools = [
+            correlate_anomalous_source_ip,
+            correlate_compromised_account,
+            correlate_app_telemetry_defender,
+            correlate_threat_intel_ip,
+            safe_query_signin_logs,
+            query_security_alerts,
         ]
         remediation_tools: list = []  # read-only advisor — no tools needed
         quality_tools: list = []
 
         triage_id = await self._create_agent("triage", triage_tools)
         threat_id = await self._create_agent("threat_intel", threat_intel_tools)
+        correlation_id = await self._create_agent("correlation", correlation_tools)
+        ai_runtime_id = await self._create_agent("ai_runtime", ai_runtime_tools)
         remediation_id = await self._create_agent("remediation", remediation_tools)
         quality_id = await self._create_agent("quality", quality_tools)
 
         routing_tools = self._build_routing_tools(
-            triage_id, threat_id, remediation_id, quality_id
+            triage_id,
+            threat_id,
+            correlation_id,
+            ai_runtime_id,
+            remediation_id,
+            quality_id,
         )
         await self._create_agent("orchestrator", routing_tools)
 
@@ -169,6 +223,8 @@ class AgentRegistry:
         self,
         triage_id: str,
         threat_id: str,
+        correlation_id: str,
+        ai_runtime_id: str,
         remediation_id: str,
         quality_id: str,
     ) -> list:
@@ -189,6 +245,20 @@ class AgentRegistry:
             """
             return await _run_sub_agent(foundry, threat_id, task)
 
+        async def call_correlation_agent(task: str) -> str:
+            """Run cross-signal correlation (identity + AI runtime + Defender + TI) via the CorrelationAgent.
+
+            task: the correlation/threat-hunting request as a plain-English string.
+            """
+            return await _run_sub_agent(foundry, correlation_id, task)
+
+        async def call_ai_runtime_agent(task: str) -> str:
+            """Detect AI-runtime threats (prompt injection, jailbreak, cost abuse, malicious models) via the AIRuntimeAgent.
+
+            task: the AI-runtime threat-detection request as a plain-English string.
+            """
+            return await _run_sub_agent(foundry, ai_runtime_id, task)
+
         async def call_remediation_agent(task: str) -> str:
             """Get read-only remediation recommendations from the RemediationAgent.
 
@@ -206,6 +276,8 @@ class AgentRegistry:
         return [
             call_triage_agent,
             call_threat_intel_agent,
+            call_correlation_agent,
+            call_ai_runtime_agent,
             call_remediation_agent,
             call_quality_agent,
         ]

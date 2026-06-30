@@ -144,7 +144,8 @@ async def test_query_security_alerts_no_severity(mock_log_analytics_client):
 
     await query_security_alerts(severity=None)
     kql: str = mock_log_analytics_client.query.call_args[0][0]
-    assert "AlertSeverity" not in kql
+    # No severity WHERE filter applied (AlertSeverity still appears in the project clause).
+    assert "where AlertSeverity" not in kql
 
 
 # ---------------------------------------------------------------------------
