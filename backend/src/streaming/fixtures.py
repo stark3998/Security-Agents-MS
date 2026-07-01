@@ -11,6 +11,23 @@ from __future__ import annotations
 
 Event = tuple[str, dict]
 
+
+# ---------------------------------------------------------------------------
+# Report streaming helper
+# ---------------------------------------------------------------------------
+
+
+def _stream_report(markdown: str) -> list[Event]:
+    """Split a report into fast ``agent_message`` delta events.
+
+    The report markdown is emitted line-by-line (keeping the trailing newline on
+    each line) so tables and lists render cleanly as the text "types out". The
+    concatenation of every delta ``text`` equals *markdown* exactly, so a caller
+    that accumulates the deltas ends up with the same text the ``done`` event
+    carries.
+    """
+    return [("agent_message", {"text": line}) for line in markdown.splitlines(keepends=True)]
+
 # ---------------------------------------------------------------------------
 # Final reports
 # ---------------------------------------------------------------------------
@@ -130,6 +147,7 @@ def _full_correlation() -> list[Event]:
         ("agent_transfer", {"from": "ThreatIntelAgent", "to": "RemediationAgent"}),
         ("agent_message", {"text": "Compiling read-only remediation guidance (all actions require human approval)…"}),
         ("agent_transfer", {"from": "RemediationAgent", "to": "QualityAgent"}),
+        *_stream_report(_FULL_REPORT),
         ("done", {"response": _FULL_REPORT}),
     ]
 
@@ -146,6 +164,7 @@ def _prompt_injection() -> list[Event]:
         ("tool_result", {"tool": "detect_coordinated_prompt_attack", "result_summary": "AITD-005 High: 3 services share prompt hash 7f3a9c…"}),
         ("agent_message", {"text": "Coordinated prompt-injection campaign confirmed across multiple services."}),
         ("agent_transfer", {"from": "AIRuntimeAgent", "to": "QualityAgent"}),
+        *_stream_report(_INJECTION_REPORT),
         ("done", {"response": _INJECTION_REPORT}),
     ]
 
@@ -162,6 +181,7 @@ def _cost_abuse() -> list[Event]:
         ("tool_result", {"tool": "query_apim_logs", "result_summary": "2 × 429 via genai-gateway"}),
         ("agent_transfer", {"from": "AIRuntimeAgent", "to": "RemediationAgent"}),
         ("agent_message", {"text": "Recommending a gateway throttle and identity validation (requires approval)."}),
+        *_stream_report(_COST_REPORT),
         ("done", {"response": _COST_REPORT}),
     ]
 
@@ -180,6 +200,7 @@ def _compromised_account() -> list[Event]:
         ("tool_result", {"tool": "correlate_threat_intel_ip", "result_summary": "AITD-009 High: 203.0.113.42 threat-intel match"}),
         ("agent_transfer", {"from": "CorrelationAgent", "to": "RemediationAgent"}),
         ("agent_message", {"text": "Recommending token revocation + credential reset (requires approval)."}),
+        *_stream_report(_COMPROMISED_REPORT),
         ("done", {"response": _COMPROMISED_REPORT}),
     ]
 

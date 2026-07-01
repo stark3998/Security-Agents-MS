@@ -12,7 +12,7 @@ interface Props {
 
 export function RightPanel({ tracker, onInvestigate }: Props) {
   return (
-    <aside className="w-[260px] border-l border-gray-200 flex flex-col bg-white">
+    <aside className="flex w-[260px] flex-none flex-col border-l border-border bg-canvas">
       <ActiveTracker
         pins={tracker.pins}
         onAdd={tracker.addPin}

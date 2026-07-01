@@ -298,6 +298,63 @@ async def test_injection_scenario_routes_to_airuntime_only():
 
 
 # ---------------------------------------------------------------------------
+# Token-by-token report streaming (agent_message deltas precede done)
+# ---------------------------------------------------------------------------
+
+
+def _trailing_report_deltas(collected, line_count):
+    """Return the last *line_count* agent_message delta texts before ``done``.
+
+    The report is streamed as the final ``line_count`` agent_message events (one
+    per report line, via ``_stream_report``) immediately preceding the terminal
+    ``done`` event.
+    """
+    done_idx = max(i for i, (t, _) in enumerate(collected) if t == "done")
+    deltas = [d["text"] for t, d in collected[:done_idx] if t == "agent_message"]
+    return deltas[-line_count:]
+
+
+@pytest.mark.asyncio
+async def test_report_streams_as_agent_message_deltas_before_done():
+    """The report is emitted as fast agent_message deltas before the done event."""
+    collected = await _collect_scenario("correlate all signals")
+
+    event_types = [t for t, _ in collected]
+    done_idx = event_types.index("done")
+    # done is last and there are agent_message deltas leading up to it
+    assert done_idx == len(collected) - 1
+    assert event_types[done_idx - 1] == "agent_message"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_message",
+    [
+        "correlate all signals and hunt AI threats",
+        "hunt prompt injection in GenAI traffic",
+        "investigate AI cost abuse",
+        "compromised account investigation",
+    ],
+)
+async def test_streamed_deltas_concatenate_to_done_response(user_message):
+    """Concatenated agent_message deltas must equal the done.response report."""
+    collected = await _collect_scenario(user_message)
+    done = [d for t, d in collected if t == "done"][-1]
+
+    line_count = len(done["response"].splitlines(keepends=True))
+    streamed = "".join(_trailing_report_deltas(collected, line_count))
+    assert streamed == done["response"]
+
+
+@pytest.mark.asyncio
+async def test_no_new_event_types_introduced():
+    """Streaming the report must not add event types beyond the SSE contract."""
+    allowed = {"agent_transfer", "tool_call", "tool_result", "agent_message", "done"}
+    collected = await _collect_scenario("correlate all signals")
+    assert {t for t, _ in collected} <= allowed
+
+
+# ---------------------------------------------------------------------------
 # Health endpoint sanity check
 # ---------------------------------------------------------------------------
 

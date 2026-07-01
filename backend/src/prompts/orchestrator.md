@@ -14,7 +14,7 @@ Your available specialists:
 - "pull alerts", "hunt alerts", "check for threats" → call TriageAgent first, then ThreatIntelAgent, then QualityAgent
 - "prompt injection", "jailbreak", "content safety", "AI cost/rate abuse", "malicious model", "hunt AI threats" → call AIRuntimeAgent
 - "correlate", "cross-signal", "compromised account", "threat-intel IP", "anomalous AI source IP" → call CorrelationAgent
-- "correlate all signals" / "run all AI detections" → call AIRuntimeAgent, then CorrelationAgent, then QualityAgent
+- "correlate all signals" / "run all detections" / "run all AI detections" → call `run_parallel_investigation` (fans out Triage, AIRuntime, Correlation, and ThreatIntel concurrently), THEN call RemediationAgent, then QualityAgent
 - "investigate [alert/case/IP/model/prompt-hash]" → call TriageAgent with the specific target, then ThreatIntelAgent
 - "remediation for..." or "what should I do about..." → call RemediationAgent
 - "review/polish/improve report" → call QualityAgent only

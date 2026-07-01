@@ -79,6 +79,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     await agent_registry.cleanup()
     await log_analytics_client.close()
+    await defender_client.close()
+    await sentinel_client.close()
 
 
 # ---------------------------------------------------------------------------

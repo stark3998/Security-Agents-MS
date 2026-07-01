@@ -1,30 +1,21 @@
 // src/api/chatApi.ts
 
-import { msalInstance } from "../auth/msalInstance";
-import { apiScopes } from "../auth/msalConfig";
+import { isLocal } from "../auth/isLocal";
 
 export interface ChatPayload {
   message: string;
   thread_id?: string;
 }
 
+/**
+ * Resolves a Bearer token. In LOCAL_MODE returns null immediately and never
+ * touches MSAL. Otherwise dynamically imports the MSAL token provider so MSAL
+ * stays out of the initial bundle.
+ */
 async function getToken(): Promise<string | null> {
-  const isLocal =
-    !import.meta.env.VITE_AZURE_CLIENT_ID ||
-    import.meta.env.VITE_AZURE_CLIENT_ID === "local-dev-client";
-
   if (isLocal) return null;
-
-  const account = msalInstance.getActiveAccount();
-  if (!account) return null;
-
-  try {
-    const result = await msalInstance.acquireTokenSilent({ scopes: apiScopes, account });
-    return result.accessToken;
-  } catch {
-    const result = await msalInstance.acquireTokenPopup({ scopes: apiScopes });
-    return result.accessToken;
-  }
+  const { acquireToken } = await import("../auth/msalTokenProvider");
+  return acquireToken();
 }
 
 /**

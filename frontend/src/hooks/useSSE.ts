@@ -23,12 +23,24 @@ function parseSSELines(chunk: string): Array<{ type: string; data: string }> {
 /**
  * Central hook for SSE-based chat with the backend.
  * Manages chat messages, workflow trace steps, and streaming state.
+ *
+ * Performance: `agent_message` tokens are accumulated into a ref buffer and
+ * flushed via a single requestAnimationFrame, coalescing many tokens into at
+ * most one React render per frame instead of one render per token.
  */
 export function useSSE() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [workflowTrace, setWorkflowTrace] = useState<TraceStep[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const stepCounterRef = useRef(0);
+
+  // rAF batching state for streamed assistant tokens.
+  const rafIdRef = useRef<number | null>(null);
+  const pendingContentRef = useRef<string>("");
+
+  // Last user prompt, retained so a failed stream can be retried.
+  const lastUserMessageRef = useRef<string | null>(null);
 
   const addTraceStep = useCallback(
     (type: SSEEventType, label: string, status: "running" | "done" = "running"): string => {
@@ -63,10 +75,56 @@ export function useSSE() {
       };
       setMessages((prev) => [...prev, userMsg]);
       setWorkflowTrace([]);
+      setError(null);
       setIsStreaming(true);
+      lastUserMessageRef.current = text;
 
       let assistantContent = "";
       const assistantMsgId = `msg-${Date.now() + 1}`;
+
+      // Reset batching buffers for this stream.
+      pendingContentRef.current = "";
+      rafIdRef.current = null;
+
+      // Commit the latest accumulated content into the assistant message in one
+      // setMessages call. Runs at most once per animation frame.
+      const commitPending = () => {
+        rafIdRef.current = null;
+        const content = pendingContentRef.current;
+        setMessages((prev) => {
+          const existing = prev.find((m) => m.id === assistantMsgId);
+          if (existing) {
+            return prev.map((m) =>
+              m.id === assistantMsgId ? { ...m, content } : m
+            );
+          }
+          return [
+            ...prev,
+            {
+              id: assistantMsgId,
+              role: "assistant" as const,
+              content,
+              timestamp: Date.now(),
+            },
+          ];
+        });
+      };
+
+      const scheduleFlush = () => {
+        if (rafIdRef.current !== null) return;
+        rafIdRef.current = requestAnimationFrame(commitPending);
+      };
+
+      // Cancel any queued frame and synchronously flush the final content so no
+      // trailing tokens are dropped.
+      const flushNow = (finalContent?: string) => {
+        if (rafIdRef.current !== null) {
+          cancelAnimationFrame(rafIdRef.current);
+          rafIdRef.current = null;
+        }
+        if (finalContent !== undefined) pendingContentRef.current = finalContent;
+        commitPending();
+      };
 
       function handleSSEEvent(type: SSEEventType, payload: Record<string, unknown>) {
         switch (type) {
@@ -90,45 +148,18 @@ export function useSSE() {
           case "agent_message": {
             const chunk = payload.text as string;
             assistantContent += chunk;
-            setMessages((prev) => {
-              const existing = prev.find((m) => m.id === assistantMsgId);
-              if (existing) {
-                return prev.map((m) =>
-                  m.id === assistantMsgId ? { ...m, content: assistantContent } : m
-                );
-              }
-              return [
-                ...prev,
-                {
-                  id: assistantMsgId,
-                  role: "assistant" as const,
-                  content: assistantContent,
-                  timestamp: Date.now(),
-                },
-              ];
-            });
+            pendingContentRef.current = assistantContent;
+            scheduleFlush();
             break;
           }
           case "done": {
             const response = payload.response as string;
             if (response) {
-              setMessages((prev) => {
-                const existing = prev.find((m) => m.id === assistantMsgId);
-                if (existing) {
-                  return prev.map((m) =>
-                    m.id === assistantMsgId ? { ...m, content: response } : m
-                  );
-                }
-                return [
-                  ...prev,
-                  {
-                    id: assistantMsgId,
-                    role: "assistant" as const,
-                    content: response,
-                    timestamp: Date.now(),
-                  },
-                ];
-              });
+              assistantContent = response;
+              flushNow(response);
+            } else {
+              // No override text: flush any buffered tokens immediately.
+              flushNow();
             }
             break;
           }
@@ -165,7 +196,12 @@ export function useSSE() {
         }
       } catch (err) {
         console.error("SSE stream error:", err);
+        // Surface a visible, retryable error in the chat flow.
+        const detail = err instanceof Error ? err.message : "Unknown error";
+        setError(`The request failed (${detail}). Please try again.`);
       } finally {
+        // Ensure any buffered tokens are committed and no frame is left pending.
+        flushNow();
         setIsStreaming(false);
       }
     },
@@ -173,9 +209,31 @@ export function useSSE() {
   );
 
   const clearChat = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    pendingContentRef.current = "";
+    lastUserMessageRef.current = null;
     setMessages([]);
     setWorkflowTrace([]);
+    setError(null);
   }, []);
 
-  return { messages, workflowTrace, isStreaming, sendMessage, clearChat };
+  // Retry the last failed prompt. The prior user bubble is removed so sendMessage
+  // re-adds a single one (it is the single source of truth for message state).
+  const retry = useCallback(() => {
+    const last = lastUserMessageRef.current;
+    if (last === null || isStreaming) return;
+    setError(null);
+    setMessages((prev) => {
+      const idx = [...prev].reverse().findIndex((m) => m.role === "user");
+      if (idx === -1) return prev;
+      const removeAt = prev.length - 1 - idx;
+      return prev.filter((_, i) => i !== removeAt);
+    });
+    void sendMessage(last);
+  }, [isStreaming, sendMessage]);
+
+  return { messages, workflowTrace, isStreaming, error, sendMessage, clearChat, retry };
 }

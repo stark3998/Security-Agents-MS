@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -13,6 +14,18 @@ from .event_bridge import AppSSEEvent, translate
 from .fixtures import select_fixture_scenario
 
 logger = logging.getLogger(__name__)
+
+# Per-event-type base pacing (seconds) for the LOCAL_MODE fixture stream.
+# agent_message is fast so the final report "types out"; the others hold a beat
+# so transfers/tool calls read as deliberate. Jitter is applied on top.
+_EVENT_PACING: dict[str, float] = {
+    "agent_transfer": 0.12,
+    "tool_call": 0.18,
+    "tool_result": 0.12,
+    "agent_message": 0.03,
+    "done": 0.05,
+}
+_PACING_JITTER = 0.2  # ±20% random jitter
 
 
 async def stream_agent_run(
@@ -69,4 +82,6 @@ async def _fixture_sse_stream(user_message: str = "") -> AsyncGenerator[str, Non
     events = select_fixture_scenario(user_message)
     for event_type, payload in events:
         yield f"event: {event_type}\ndata: {json.dumps(payload)}\n\n"
-        await asyncio.sleep(0.15)  # small delay to simulate real streaming
+        base = _EVENT_PACING.get(event_type, 0.12)
+        delay = base * random.uniform(1 - _PACING_JITTER, 1 + _PACING_JITTER)
+        await asyncio.sleep(delay)  # per-event-type pacing + jitter for a lifelike demo

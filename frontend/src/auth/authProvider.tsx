@@ -1,26 +1,29 @@
 // src/auth/authProvider.tsx
 
-import React from "react";
-import { MsalProvider } from "@azure/msal-react";
-import { msalInstance } from "./msalInstance";
+import { lazy, Suspense, type ReactNode } from "react";
+import { isLocal } from "./isLocal";
+
+// MSAL is code-split: React.lazy defers loading @azure/msal-react + the instance
+// until this component actually renders (i.e. only when NOT in LOCAL_MODE).
+const MsalAuthProvider = lazy(() => import("./MsalAuthProvider"));
 
 interface AuthProviderProps {
-  children: React.ReactNode;
+  children: ReactNode;
 }
 
 /**
  * Wraps the app in MsalProvider for Entra ID auth.
  * In LOCAL_MODE (no VITE_AZURE_CLIENT_ID or set to "local-dev-client"),
- * renders children directly — no MSAL, no redirects.
+ * renders children directly — no MSAL, no redirects, MSAL never downloaded.
  */
 export function AuthProvider({ children }: AuthProviderProps) {
-  const isLocal =
-    !import.meta.env.VITE_AZURE_CLIENT_ID ||
-    import.meta.env.VITE_AZURE_CLIENT_ID === "local-dev-client";
-
   if (isLocal) {
     return <>{children}</>;
   }
 
-  return <MsalProvider instance={msalInstance}>{children}</MsalProvider>;
+  return (
+    <Suspense fallback={<>{children}</>}>
+      <MsalAuthProvider>{children}</MsalAuthProvider>
+    </Suspense>
+  );
 }

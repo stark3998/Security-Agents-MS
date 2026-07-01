@@ -1,20 +1,104 @@
+/* src/index.css */
+
+/* Self-hosted variable fonts (loaded from node_modules, tree-shaken into a font chunk). */
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-body {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  -webkit-font-smoothing: antialiased;
+/*
+ * Semantic design tokens as space-separated RGB triples so Tailwind can apply
+ * an <alpha-value> (see tailwind.config.ts). :root = light, .dark = dark.
+ */
+:root {
+  --c-canvas: 248 250 252;
+  --c-surface: 255 255 255;
+  --c-surface-2: 241 245 249;
+  --c-border: 226 232 240;
+  --c-fg: 15 23 42;
+  --c-muted: 100 116 139;
+  /* Darkened to 600-level so white-on-primary and primary-on-tint clear AA 4.5:1. */
+  --c-primary: 79 70 229;
+  --c-primary-fg: 255 255 255;
+  /* Primary hue used for chip TEXT on a primary tint (same as --c-primary in light). */
+  --c-primary-chip: 79 70 229;
+  /* Darkened to 700/800-level so hue-on-tint chip text clears AA 4.5:1. */
+  --c-accent: 21 94 117;
+  --c-sev-critical: 190 18 60;
+  --c-sev-high: 154 52 18;
+  --c-sev-medium: 133 77 14;
+  --c-sev-low: 22 101 52;
+  --c-sev-info: 3 105 161;
+
+  color-scheme: light;
 }
 
-/* Custom scrollbar */
+.dark {
+  --c-canvas: 2 6 23;
+  --c-surface: 15 23 42;
+  --c-surface-2: 30 41 59;
+  --c-border: 51 65 85;
+  --c-fg: 226 232 240;
+  --c-muted: 148 163 184;
+  /* Slightly darkened so white-on-primary (user bubbles, Add-to-Tracker) clears AA 4.5:1. */
+  --c-primary: 130 80 245;
+  --c-primary-fg: 255 255 255;
+  /* Brighter violet for chip TEXT on a primary tint (fill is too close to a dark primary). */
+  --c-primary-chip: 167 139 250;
+  --c-accent: 34 211 238;
+  /* Brightened to rose-400 so critical chip text clears AA 4.5:1 on its tint. */
+  --c-sev-critical: 248 113 133;
+  --c-sev-high: 249 115 22;
+  --c-sev-medium: 234 179 8;
+  --c-sev-low: 34 197 94;
+  --c-sev-info: 56 189 248;
+
+  color-scheme: dark;
+}
+
+@layer base {
+  html {
+    font-family: theme("fontFamily.sans");
+  }
+
+  body {
+    @apply bg-canvas text-fg;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+/* Token-based scrollbar (works in both themes). */
 ::-webkit-scrollbar {
-  width: 4px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #d1d5db;
-  border-radius: 2px;
+  background: rgb(var(--c-border));
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--c-muted) / 0.6);
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--c-border)) transparent;
+}
+
+/*
+ * Reduced-motion guard for pure-CSS looping animations. Framer Motion's m.*
+ * components are covered globally by <MotionConfig reducedMotion="user">, but the
+ * CSS keyframe utilities below bypass it. Neither carries essential information,
+ * so disabling them under prefers-reduced-motion is safe.
+ */
+@media (prefers-reduced-motion: reduce) {
+  .animate-shimmer,
+  .animate-caret-blink {
+    animation: none !important;
+  }
 }

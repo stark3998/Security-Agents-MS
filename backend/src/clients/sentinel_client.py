@@ -81,6 +81,7 @@ class SentinelClient:
         self._rg = settings.AZURE_SENTINEL_RESOURCE_GROUP
         self._workspace = settings.AZURE_SENTINEL_WORKSPACE_NAME
         self._credential = None
+        self._http: httpx.AsyncClient | None = None
 
         if settings.LOCAL_MODE:
             logger.warning("LOCAL MODE ACTIVE — SentinelClient returning fixture data")
@@ -110,20 +111,31 @@ class SentinelClient:
         )
         return token.token
 
+    def _client(self) -> httpx.AsyncClient:
+        """Return the lazily-created, reused HTTP client (never in LOCAL_MODE)."""
+        if self._http is None:
+            self._http = httpx.AsyncClient(timeout=30.0)
+        return self._http
+
     async def _get(self, path: str, params: dict | None = None) -> dict:
         token = await self._get_token()
         url = self._base_url() + path
         merged_params: dict = {"api-version": _API_VERSION}
         if params:
             merged_params.update(params)
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.get(
-                url,
-                params=merged_params,
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            response.raise_for_status()
-            return response.json()
+        response = await self._client().get(
+            url,
+            params=merged_params,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    async def close(self) -> None:
+        """Close the reused HTTP client if one was created."""
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
 
     # ------------------------------------------------------------------
     # Public API

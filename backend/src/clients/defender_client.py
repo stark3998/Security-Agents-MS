@@ -124,6 +124,7 @@ class DefenderClient:
         self._local_mode = settings.LOCAL_MODE
         self._api_base = settings.AZURE_DEFENDER_API_BASE.rstrip("/")
         self._credential = None
+        self._http: httpx.AsyncClient | None = None
 
         if settings.LOCAL_MODE:
             logger.warning("LOCAL MODE ACTIVE — DefenderClient returning fixture data")
@@ -158,6 +159,12 @@ class DefenderClient:
         )
         return token.token
 
+    def _client(self) -> httpx.AsyncClient:
+        """Return the lazily-created, reused HTTP client (never in LOCAL_MODE)."""
+        if self._http is None:
+            self._http = httpx.AsyncClient(timeout=60.0)
+        return self._http
+
     async def run_hunting_query(self, kql: str) -> list[dict]:
         """Run an Advanced Hunting KQL query and return the result rows."""
         if self._local_mode:
@@ -171,14 +178,19 @@ class DefenderClient:
             return _FIXTURE_AI_ALERTS
 
         token = await self._get_token()
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.post(
-                f"{self._api_base}/api/advancedhunting/run",
-                json={"Query": kql},
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            response.raise_for_status()
-            return response.json().get("Results", [])
+        response = await self._client().post(
+            f"{self._api_base}/api/advancedhunting/run",
+            json={"Query": kql},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        response.raise_for_status()
+        return response.json().get("Results", [])
+
+    async def close(self) -> None:
+        """Close the reused HTTP client if one was created."""
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None
 
     # ------------------------------------------------------------------
     # Public API

@@ -1,11 +1,17 @@
 // src/components/sidebar/DateSearch.tsx
 
 import { useState } from "react";
+import { m } from "motion/react";
+import { SectionCard } from "../ui/SectionCard";
+import { CalendarIcon } from "../ui/icons";
 
 interface Props {
   onSearch: (msg: string) => void;
   disabled: boolean;
 }
+
+const inputClass =
+  "w-full mt-1 rounded-lg border border-border bg-surface-2 px-2.5 py-1.5 text-sm text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-primary [color-scheme:light] dark:[color-scheme:dark]";
 
 export function DateSearch({ onSearch, disabled }: Props) {
   const today = new Date().toISOString().split("T")[0];
@@ -14,46 +20,53 @@ export function DateSearch({ onSearch, disabled }: Props) {
   const [endDate, setEndDate] = useState(today);
 
   return (
-    <div>
-      <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-3">
-        📅 Date-Specific Searches
-      </h3>
-      <div className="space-y-2">
+    <SectionCard icon={<CalendarIcon width={14} height={14} />} title="Date-Specific Searches">
+      <div className="space-y-2.5">
         <div>
-          <label className="text-xs text-gray-500">Start Date</label>
+          <label htmlFor="date-search-start" className="text-[11px] font-medium text-muted">
+            Start Date
+          </label>
           <input
+            id="date-search-start"
             type="date"
             value={startDate}
             onChange={(e) => setStartDate(e.target.value)}
-            className="w-full mt-1 px-2 py-1.5 text-sm border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+            className={inputClass}
           />
         </div>
         <div>
-          <label className="text-xs text-gray-500">End Date</label>
+          <label htmlFor="date-search-end" className="text-[11px] font-medium text-muted">
+            End Date
+          </label>
           <input
+            id="date-search-end"
             type="date"
             value={endDate}
             onChange={(e) => setEndDate(e.target.value)}
-            className="w-full mt-1 px-2 py-1.5 text-sm border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+            className={inputClass}
           />
         </div>
-        <div className="grid grid-cols-2 gap-2 pt-1">
-          <button
+        <div className="grid grid-cols-2 gap-2 pt-0.5">
+          <m.button
             onClick={() => onSearch(`Hunt all IOCs from ${startDate} to ${endDate}`)}
             disabled={disabled}
-            className="px-2 py-1.5 text-xs bg-blue-50 text-blue-700 border border-blue-200 rounded hover:bg-blue-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            whileHover={disabled ? undefined : { y: -2 }}
+            whileTap={disabled ? undefined : { scale: 0.96 }}
+            className="rounded-lg border border-severity-info/25 bg-severity-info/10 px-2 py-1.5 text-[11px] font-medium text-severity-info transition-colors hover:bg-severity-info/15 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-severity-info focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
           >
-            🌐 Hunt: All IOCs in Timeframe
-          </button>
-          <button
+            All IOCs in Timeframe
+          </m.button>
+          <m.button
             onClick={() => onSearch(`Hunt security alerts from ${startDate} to ${endDate}`)}
             disabled={disabled}
-            className="px-2 py-1.5 text-xs bg-red-50 text-red-700 border border-red-200 rounded hover:bg-red-100 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+            whileHover={disabled ? undefined : { y: -2 }}
+            whileTap={disabled ? undefined : { scale: 0.96 }}
+            className="rounded-lg border border-severity-critical/25 bg-severity-critical/10 px-2 py-1.5 text-[11px] font-medium text-severity-critical transition-colors hover:bg-severity-critical/15 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-severity-critical focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
           >
-            🚨 Hunt: Alerts in Timeframe
-          </button>
+            Alerts in Timeframe
+          </m.button>
         </div>
       </div>
-    </div>
+    </SectionCard>
   );
 }

@@ -273,6 +273,29 @@ class AgentRegistry:
             """
             return await _run_sub_agent(foundry, quality_id, task)
 
+        async def run_parallel_investigation(task: str) -> str:
+            """Fan out to Triage, AIRuntime, Correlation and ThreatIntel concurrently — use for "correlate all signals" / "run all detections" requests.
+
+            Runs the four independent specialist agents at the same time and
+            returns their briefs merged into one Markdown string (one section per
+            agent). Follow this with RemediationAgent and QualityAgent.
+
+            task: the investigation request as a plain-English string.
+            """
+            fan_out = {
+                "TriageAgent": triage_id,
+                "AIRuntimeAgent": ai_runtime_id,
+                "CorrelationAgent": correlation_id,
+                "ThreatIntelAgent": threat_id,
+            }
+            briefs = await asyncio.gather(
+                *[_run_sub_agent(foundry, agent_id, task) for agent_id in fan_out.values()]
+            )
+            return "\n\n".join(
+                f"## {label}\n\n{brief}"
+                for label, brief in zip(fan_out.keys(), briefs)
+            )
+
         return [
             call_triage_agent,
             call_threat_intel_agent,
@@ -280,4 +303,5 @@ class AgentRegistry:
             call_ai_runtime_agent,
             call_remediation_agent,
             call_quality_agent,
+            run_parallel_investigation,
         ]
