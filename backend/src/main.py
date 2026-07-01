@@ -10,15 +10,30 @@ from typing import AsyncGenerator
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from .middleware.security_headers import make_security_headers_middleware
+
 from .agents.registry import AgentRegistry
 from .clients.defender_client import DefenderClient
+from .clients.factory import ProjectClientFactory
 from .clients.foundry_client import FoundryClient
 from .clients.graph_client import GraphClient
 from .clients.log_analytics_client import LogAnalyticsClient
 from .clients.sentinel_client import SentinelClient
-from .config import Settings, get_settings
+from .config import Settings, assert_safe_environment, get_settings
+from .persistence.repository import (
+    CosmosProjectRepository,
+    InMemoryProjectRepository,
+    ProjectRepository,
+)
+from .persistence.secrets import (
+    InMemorySecretProvider,
+    KeyVaultSecretProvider,
+    SecretProvider,
+)
 from .routers import chat as chat_module
+from .routers import projects as projects_module
 from .routers.chat import router as chat_router
+from .routers.projects import router as projects_router
 from .tools.ai_runtime_tools import init_ai_runtime_tools
 from .tools.correlation_tools import init_correlation_tools
 from .tools.graph_tools import init_graph_tools
@@ -37,6 +52,10 @@ logger = logging.getLogger(__name__)
 
 settings: Settings = get_settings()
 
+# Refuse to start with LOCAL_MODE (auth/RBAC disabled, admin mock user) in a
+# deployed environment. Runs before any client/route is constructed.
+assert_safe_environment(settings)
+
 # ---------------------------------------------------------------------------
 # Client singletons (created before lifespan so they can be injected anywhere)
 # ---------------------------------------------------------------------------
@@ -47,6 +66,30 @@ log_analytics_client = LogAnalyticsClient(settings)
 sentinel_client = SentinelClient(settings)
 defender_client = DefenderClient(settings)
 agent_registry = AgentRegistry(foundry_client, settings)
+
+# ---------------------------------------------------------------------------
+# Persistence + per-project client factory
+#
+# LOCAL_MODE uses fully in-memory providers (no network); real mode uses Cosmos
+# DB + Key Vault via managed identity. The factory builds/caches per-project
+# client bundles; the module-global clients above remain the *default* used when
+# no bundle is active (preserves LOCAL_MODE + the existing tests).
+# ---------------------------------------------------------------------------
+
+secret_provider: SecretProvider
+repo: ProjectRepository
+if settings.LOCAL_MODE:
+    secret_provider = InMemorySecretProvider()
+    repo = InMemoryProjectRepository(settings)
+else:
+    secret_provider = KeyVaultSecretProvider(settings.AZURE_KEY_VAULT_URI)
+    repo = CosmosProjectRepository(
+        settings.AZURE_COSMOS_ENDPOINT,
+        settings.AZURE_COSMOS_DATABASE,
+        settings.AZURE_COSMOS_CONTAINER,
+    )
+
+client_factory = ProjectClientFactory(settings, secret_provider)
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +121,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     yield
 
     await agent_registry.cleanup()
+    await client_factory.aclose_all()
+    await repo.aclose()
+    await secret_provider.aclose()
     await log_analytics_client.close()
     await defender_client.close()
     await sentinel_client.close()
@@ -94,11 +140,31 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS — only loosen in LOCAL_MODE; production traffic goes through Azure API Management
+# ---------------------------------------------------------------------------
+# Security headers (unconditional) — CSP, anti-clickjacking, MIME sniffing,
+# referrer policy. HSTS is added only outside LOCAL_MODE (localhost is http).
+# ---------------------------------------------------------------------------
+
+app.middleware("http")(
+    make_security_headers_middleware(local_mode=settings.LOCAL_MODE)
+)
+
+# CORS — loosen for local dev; in production only when an explicit allowlist is
+# configured (otherwise prod stays locked down — traffic goes via Azure APIM).
 if settings.LOCAL_MODE:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:5173"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+elif settings.CORS_ALLOWED_ORIGINS.strip():
+    _origins = [
+        o.strip() for o in settings.CORS_ALLOWED_ORIGINS.split(",") if o.strip()
+    ]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_origins,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -109,9 +175,13 @@ if settings.LOCAL_MODE:
 
 app.dependency_overrides[chat_module.get_registry] = lambda: agent_registry
 app.dependency_overrides[chat_module.get_foundry] = lambda: foundry_client
+app.dependency_overrides[projects_module.get_repo] = lambda: repo
+app.dependency_overrides[projects_module.get_secrets] = lambda: secret_provider
+app.dependency_overrides[projects_module.get_factory] = lambda: client_factory
 
 # ---------------------------------------------------------------------------
 # Routers
 # ---------------------------------------------------------------------------
 
 app.include_router(chat_router, prefix="/api", tags=["chat"])
+app.include_router(projects_router, prefix="/api", tags=["projects"])

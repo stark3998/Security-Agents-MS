@@ -7,13 +7,16 @@ import { SendIcon } from "../ui/icons";
 interface Props {
   onSend: (msg: string) => void;
   disabled: boolean;
+  /** When true, no project is selected: input is blocked with a prompt to pick one. */
+  noProject?: boolean;
 }
 
 const MAX_TEXTAREA_HEIGHT = 160;
 
-export function InputBar({ onSend, disabled }: Props) {
+export function InputBar({ onSend, disabled, noProject = false }: Props) {
   const [value, setValue] = useState("");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const inputDisabled = disabled || noProject;
 
   // Auto-grow the textarea to fit content, capped at MAX_TEXTAREA_HEIGHT.
   useEffect(() => {
@@ -24,7 +27,7 @@ export function InputBar({ onSend, disabled }: Props) {
   }, [value]);
 
   const handleSend = () => {
-    if (!value.trim() || disabled) return;
+    if (!value.trim() || inputDisabled) return;
     onSend(value.trim());
     setValue("");
   };
@@ -36,7 +39,13 @@ export function InputBar({ onSend, disabled }: Props) {
     }
   };
 
-  const canSend = !disabled && value.trim().length > 0;
+  const canSend = !inputDisabled && value.trim().length > 0;
+
+  const placeholder = noProject
+    ? "Select or create a project to start"
+    : disabled
+      ? "Agent is working…"
+      : "Ask the SecOps fleet a question…";
 
   return (
     <div className="border-t border-border bg-canvas px-4 py-3">
@@ -47,10 +56,8 @@ export function InputBar({ onSend, disabled }: Props) {
             value={value}
             onChange={(e) => setValue(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={
-              disabled ? "Agent is working…" : "Ask the SecOps fleet a question…"
-            }
-            disabled={disabled}
+            placeholder={placeholder}
+            disabled={inputDisabled}
             rows={1}
             aria-label="Chat message input"
             className="flex-1 resize-none bg-transparent px-2 py-1.5 text-sm text-fg placeholder:text-muted focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"

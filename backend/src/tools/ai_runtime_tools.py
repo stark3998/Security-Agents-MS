@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 from datetime import timedelta
 
+from ..clients.context import current_bundle
 from ..clients.defender_client import DefenderClient
 from ..clients.log_analytics_client import LogAnalyticsClient
 from .formatting import (
@@ -65,6 +66,41 @@ def init_ai_runtime_tools(
 
 
 # ---------------------------------------------------------------------------
+# Per-request resolvers (prefer the project bundle, else the module global)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_la() -> LogAnalyticsClient:
+    """Return the per-request project client if a bundle is active, else the
+    module global (unchanged behaviour when no bundle is set)."""
+    bundle = current_bundle()
+    if bundle is not None and bundle.log_analytics is not None:
+        return bundle.log_analytics
+    assert _la_client is not None, (
+        "ai_runtime tools not initialised — call init_ai_runtime_tools() first"
+    )
+    return _la_client
+
+
+def _resolve_defender() -> DefenderClient:
+    """Return the per-request project client if a bundle is active, else the
+    module global (unchanged behaviour when no bundle is set)."""
+    bundle = current_bundle()
+    if bundle is not None and bundle.defender is not None:
+        return bundle.defender
+    assert _defender_client is not None
+    return _defender_client
+
+
+def _resolve_preview() -> bool:
+    """Return the active preview flag (bundle's when set, else the module global)."""
+    bundle = current_bundle()
+    if bundle is not None:
+        return bundle.preview_enabled
+    return _preview_enabled
+
+
+# ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
 
@@ -74,10 +110,7 @@ def _clamp_hours(hours_back: int) -> int:
 
 
 async def _query(kql: str, hours_back: int) -> list[dict]:
-    assert _la_client is not None, (
-        "ai_runtime tools not initialised — call init_ai_runtime_tools() first"
-    )
-    return await _la_client.query(kql, timedelta(hours=hours_back))
+    return await _resolve_la().query(kql, timedelta(hours=hours_back))
 
 
 async def _preview_rows(table: str, kql: str, hours_back: int) -> tuple[list[dict], bool]:
@@ -86,10 +119,10 @@ async def _preview_rows(table: str, kql: str, hours_back: int) -> tuple[list[dic
     Returns ``(rows, available)``. ``available`` is False when the preview table
     is disabled or absent — callers mark the finding degraded and add a caveat.
     """
-    assert _la_client is not None
-    if not _preview_enabled:
+    la = _resolve_la()
+    if not _resolve_preview():
         return [], False
-    if not await _la_client.table_exists(table):
+    if not await la.table_exists(table):
         return [], False
     return await _query(kql, hours_back), True
 
@@ -111,7 +144,6 @@ async def detect_prompt_injection(hours_back: int = 1) -> str:
 
     Fires when 3+ injection signals correlate. hours_back caps the lookback.
     """
-    assert _defender_client is not None
     hours_back = _clamp_hours(hours_back)
     signals: list[str] = []
     caveats: list[str] = []
@@ -149,7 +181,7 @@ async def detect_prompt_injection(hours_back: int = 1) -> str:
     elif not asim_ok:
         caveats.append("ASimAgentEventLogs unavailable (not GA) — agent-event arm skipped")
 
-    defender_alerts = await _defender_client.list_ai_security_alerts(category="PromptInjection")
+    defender_alerts = await _resolve_defender().list_ai_security_alerts(category="PromptInjection")
     if defender_alerts:
         signals.append("SecurityAlert")
 
@@ -441,18 +473,18 @@ async def detect_malicious_ai_model(hours_back: int = 1) -> str:
     fusing Defender model-integrity alerts, their AlertEvidence (file hashes),
     and projected agent risk events. Fires on any model-integrity alert.
     """
-    assert _defender_client is not None
     hours_back = _clamp_hours(hours_back)
     signals: list[str] = []
     caveats: list[str] = []
 
-    model_alerts = await _defender_client.list_ai_security_alerts(category="MaliciousModel")
+    defender = _resolve_defender()
+    model_alerts = await defender.list_ai_security_alerts(category="MaliciousModel")
     if not model_alerts:
         return format_findings([])
     signals.append("SecurityAlert")
 
     alert = model_alerts[0]
-    evidence = await _defender_client.get_alert_evidence(alert.get("SystemAlertId", ""))
+    evidence = await defender.get_alert_evidence(alert.get("SystemAlertId", ""))
     file_hash = next(
         (e.get("SHA256") for e in evidence if e.get("EntityType") == "File"), None
     )

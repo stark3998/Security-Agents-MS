@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from datetime import timedelta
 
+from ..clients.context import current_bundle
 from ..clients.defender_client import DefenderClient
 from ..clients.log_analytics_client import LogAnalyticsClient
 from .formatting import (
@@ -44,6 +45,41 @@ def init_correlation_tools(
 
 
 # ---------------------------------------------------------------------------
+# Per-request resolvers (prefer the project bundle, else the module global)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_la() -> LogAnalyticsClient:
+    """Return the per-request project client if a bundle is active, else the
+    module global (unchanged behaviour when no bundle is set)."""
+    bundle = current_bundle()
+    if bundle is not None and bundle.log_analytics is not None:
+        return bundle.log_analytics
+    assert _la_client is not None, (
+        "correlation tools not initialised — call init_correlation_tools() first"
+    )
+    return _la_client
+
+
+def _resolve_defender() -> DefenderClient:
+    """Return the per-request project client if a bundle is active, else the
+    module global (unchanged behaviour when no bundle is set)."""
+    bundle = current_bundle()
+    if bundle is not None and bundle.defender is not None:
+        return bundle.defender
+    assert _defender_client is not None
+    return _defender_client
+
+
+def _resolve_preview() -> bool:
+    """Return the active preview flag (bundle's when set, else the module global)."""
+    bundle = current_bundle()
+    if bundle is not None:
+        return bundle.preview_enabled
+    return _preview_enabled
+
+
+# ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
 
@@ -53,17 +89,14 @@ def _clamp_hours(hours_back: int) -> int:
 
 
 async def _query(kql: str, hours_back: int) -> list[dict]:
-    assert _la_client is not None, (
-        "correlation tools not initialised — call init_correlation_tools() first"
-    )
-    return await _la_client.query(kql, timedelta(hours=hours_back))
+    return await _resolve_la().query(kql, timedelta(hours=hours_back))
 
 
 async def _preview_rows(table: str, kql: str, hours_back: int) -> tuple[list[dict], bool]:
-    assert _la_client is not None
-    if not _preview_enabled:
+    la = _resolve_la()
+    if not _resolve_preview():
         return [], False
-    if not await _la_client.table_exists(table):
+    if not await la.table_exists(table):
         return [], False
     return await _query(kql, hours_back), True
 
@@ -270,7 +303,6 @@ async def correlate_app_telemetry_defender(hours_back: int = 24) -> str:
     security traces) with Defender security alerts for the same entity. Dual
     confirmation across app + platform dramatically reduces false positives.
     """
-    assert _defender_client is not None
     hours_back = _clamp_hours(hours_back)
 
     genai_rows = await _query(
@@ -299,7 +331,7 @@ async def correlate_app_telemetry_defender(hours_back: int = 24) -> str:
             if key:
                 app_entities[str(key)] = app_entities.get(str(key), 0) + 1
 
-    defender_alerts = await _defender_client.list_ai_security_alerts()
+    defender_alerts = await _resolve_defender().list_ai_security_alerts()
     alert_entities: dict[str, dict] = {}
     for a in defender_alerts:
         for key in (a.get("CompromisedEntity"), a.get("AccountUpn")):
@@ -344,10 +376,9 @@ async def correlate_threat_intel_ip(hours_back: int = 24) -> str:
     Fires when a known-malicious IP contacts any Azure AI endpoint, attaching the
     TI confidence and threat type.
     """
-    assert _defender_client is not None
     hours_back = _clamp_hours(hours_back)
 
-    ti_indicators = await _defender_client.list_threat_intel_indicators()
+    ti_indicators = await _resolve_defender().list_threat_intel_indicators()
     ti_ips = {
         str(i.get("ObservableValue")): i
         for i in ti_indicators

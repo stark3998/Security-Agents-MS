@@ -2,6 +2,7 @@
 
 import { useState, useCallback, useRef } from "react";
 import { sendChatMessage } from "../api/chatApi";
+import { useProject } from "../context/ProjectProvider";
 import type { Message, TraceStep, SSEEventType } from "../types/events";
 
 function parseSSELines(chunk: string): Array<{ type: string; data: string }> {
@@ -29,6 +30,7 @@ function parseSSELines(chunk: string): Array<{ type: string; data: string }> {
  * most one React render per frame instead of one render per token.
  */
 export function useSSE() {
+  const { selectedProjectId } = useProject();
   const [messages, setMessages] = useState<Message[]>([]);
   const [workflowTrace, setWorkflowTrace] = useState<TraceStep[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
@@ -167,7 +169,10 @@ export function useSSE() {
       }
 
       try {
-        const stream = await sendChatMessage({ message: text });
+        const stream = await sendChatMessage({
+          message: text,
+          project_id: selectedProjectId ?? undefined,
+        });
         const reader = stream.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -205,7 +210,7 @@ export function useSSE() {
         setIsStreaming(false);
       }
     },
-    [isStreaming, addTraceStep, completeTraceStep]
+    [isStreaming, addTraceStep, completeTraceStep, selectedProjectId]
   );
 
   const clearChat = useCallback(() => {

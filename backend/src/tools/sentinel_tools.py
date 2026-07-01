@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 
+from ..clients.context import current_bundle
 from ..clients.sentinel_client import SentinelClient
 
 logger = logging.getLogger(__name__)
@@ -17,6 +18,18 @@ def init_sentinel_tools(client: SentinelClient) -> None:
     """Inject the shared ``SentinelClient`` instance at application startup."""
     global _sentinel_client
     _sentinel_client = client
+
+
+def _resolve_sentinel() -> SentinelClient:
+    """Return the per-request project client if a bundle is active, else the
+    module global (unchanged behaviour when no bundle is set)."""
+    bundle = current_bundle()
+    if bundle is not None and bundle.sentinel is not None:
+        return bundle.sentinel
+    assert _sentinel_client is not None, (
+        "SentinelClient not initialised — call init_sentinel_tools() first"
+    )
+    return _sentinel_client
 
 
 # ---------------------------------------------------------------------------
@@ -53,11 +66,7 @@ async def list_open_incidents(severity: str | None = None) -> str:
     severity: 'High', 'Medium', 'Low', or None for all severity levels.
     Returns a Markdown table with incident details.
     """
-    assert _sentinel_client is not None, (
-        "SentinelClient not initialised — call init_sentinel_tools() first"
-    )
-
-    incidents = await _sentinel_client.list_incidents(severity=severity)
+    incidents = await _resolve_sentinel().list_incidents(severity=severity)
     rows: list[dict] = []
     for inc in incidents:
         props = inc.get("properties") or {}
@@ -78,11 +87,7 @@ async def get_incident_detail(incident_id: str) -> str:
 
     Returns a formatted Markdown block with all available incident properties.
     """
-    assert _sentinel_client is not None, (
-        "SentinelClient not initialised — call init_sentinel_tools() first"
-    )
-
-    incident = await _sentinel_client.get_incident(incident_id)
+    incident = await _resolve_sentinel().get_incident(incident_id)
     props = incident.get("properties") or incident
 
     lines = [
@@ -109,11 +114,7 @@ async def get_threat_intel_indicators(keyword: str) -> str:
     keyword: IP address, domain name, hash, or any display name substring.
     Returns a Markdown table of matching indicators.
     """
-    assert _sentinel_client is not None, (
-        "SentinelClient not initialised — call init_sentinel_tools() first"
-    )
-
-    indicators = await _sentinel_client.list_threat_indicators(keyword=keyword)
+    indicators = await _resolve_sentinel().list_threat_indicators(keyword=keyword)
     rows: list[dict] = []
     for ti in indicators:
         props = ti.get("properties") or {}

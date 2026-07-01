@@ -13,8 +13,12 @@ from __future__ import annotations
 import logging
 import re
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 from ..config import Settings
+
+if TYPE_CHECKING:
+    from ..models.project import DataSource
 
 logger = logging.getLogger(__name__)
 
@@ -474,6 +478,36 @@ class LogAnalyticsClient:
         self._client: LogsQueryClient | None = LogsQueryClient(  # type: ignore[assignment]
             credential=DefaultAzureCredential()
         )
+
+    @classmethod
+    def from_data_source(
+        cls,
+        ds: "DataSource",
+        credential: object | None,
+        *,
+        local_mode: bool,
+        preview_enabled: bool = True,
+    ) -> "LogAnalyticsClient":
+        """Build a per-project client from a :class:`DataSource` without touching
+        ``__init__(settings)``.
+
+        *credential* is an aio credential built by
+        :func:`clients.credentials.build_credential` (``None`` in ``local_mode``,
+        where the client short-circuits to fixtures).
+        """
+        self = cls.__new__(cls)
+        self._local_mode = local_mode
+        self._workspace_id = ds.workspace_id or ""
+        self._preview_enabled = preview_enabled
+        self._client = None
+
+        if local_mode:
+            return self
+
+        from azure.monitor.query.aio import LogsQueryClient  # type: ignore[import-untyped]
+
+        self._client = LogsQueryClient(credential=credential)  # type: ignore[arg-type]
+        return self
 
     async def query(self, kql: str, timespan: timedelta) -> list[dict]:
         """Execute *kql* against the configured workspace and return rows as dicts.

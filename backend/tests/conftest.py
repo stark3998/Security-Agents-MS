@@ -13,6 +13,21 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
 # ---------------------------------------------------------------------------
+# Rate-limiter isolation: reset the module-level counters before every test so
+# the in-app sliding-window limiter never throttles across tests.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter():
+    from src.middleware import rate_limit
+
+    rate_limit.reset()
+    yield
+    rate_limit.reset()
+
+
+# ---------------------------------------------------------------------------
 # RSA key pair for JWT signing in auth tests
 # ---------------------------------------------------------------------------
 
@@ -46,6 +61,8 @@ def rsa_private_pem(rsa_private_key):
 def local_settings(monkeypatch):
     """Settings with LOCAL_MODE=True so no Azure calls are made."""
     monkeypatch.setenv("LOCAL_MODE", "true")
+    # LOCAL_MODE is only permitted outside production (startup guard).
+    monkeypatch.setenv("ENVIRONMENT", "development")
     monkeypatch.setenv("AZURE_TENANT_ID", "test-tenant")
     monkeypatch.setenv("AZURE_CLIENT_ID", "test-client")
     monkeypatch.setenv("AZURE_CLIENT_SECRET", "test-secret")
@@ -68,6 +85,7 @@ def local_settings(monkeypatch):
 def prod_settings(monkeypatch):
     """Settings with LOCAL_MODE=False for auth validation tests."""
     monkeypatch.setenv("LOCAL_MODE", "false")
+    monkeypatch.setenv("ENVIRONMENT", "production")
     monkeypatch.setenv("AZURE_TENANT_ID", "test-tenant-id")
     monkeypatch.setenv("AZURE_CLIENT_ID", "test-client")
     monkeypatch.setenv("AZURE_CLIENT_SECRET", "test-secret")
@@ -115,14 +133,19 @@ def mock_log_analytics_client():
 
 @pytest.fixture
 def local_app_client(local_settings):
-    """Sync TestClient for the FastAPI app running in LOCAL_MODE."""
-    # Patch all Azure SDK instantiations so imports don't fail. These classes are
-    # imported lazily inside each client's __init__, so they are not module-level
-    # attributes — create=True lets patch install them without raising.
+    """Sync TestClient for the FastAPI app running in LOCAL_MODE.
+
+    In LOCAL_MODE the app uses the in-memory repository + secret provider, so no
+    Cosmos/Key Vault SDK is imported. The ``azure.cosmos`` / ``azure.keyvault``
+    patches (``create=True``) are belt-and-braces so an accidental real-mode
+    import path can never reach Azure during tests.
+    """
     with (
         patch("src.clients.foundry_client.AgentsClient", MagicMock(), create=True),
         patch("src.clients.graph_client.GraphServiceClient", MagicMock(), create=True),
         patch("src.clients.log_analytics_client.LogsQueryClient", MagicMock(), create=True),
+        patch("src.persistence.repository.CosmosClient", MagicMock(), create=True),
+        patch("src.persistence.secrets.SecretClient", MagicMock(), create=True),
         patch("src.main.get_settings", return_value=local_settings),
     ):
         from src.main import app

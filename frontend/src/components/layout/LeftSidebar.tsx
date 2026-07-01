@@ -14,10 +14,21 @@ interface Props {
   onSendMessage: (msg: string) => void;
   onClear: () => void;
   isStreaming: boolean;
+  /** True when no project is selected — blocks the hunt actions. */
+  noProject?: boolean;
 }
 
-export function LeftSidebar({ workflowTrace, onSendMessage, onClear, isStreaming }: Props) {
+export function LeftSidebar({
+  workflowTrace,
+  onSendMessage,
+  onClear,
+  isStreaming,
+  noProject = false,
+}: Props) {
   const [confirming, setConfirming] = useState(false);
+
+  // Hunt actions require a selected project (and no in-flight stream).
+  const huntsDisabled = isStreaming || noProject;
 
   const handleClear = () => {
     onClear();
@@ -27,9 +38,9 @@ export function LeftSidebar({ workflowTrace, onSendMessage, onClear, isStreaming
   return (
     <aside className="flex w-[280px] flex-none flex-col overflow-hidden border-r border-border bg-canvas">
       <div className="flex-1 space-y-3 overflow-y-auto p-3">
-        <DateSearch onSearch={onSendMessage} disabled={isStreaming} />
-        <AIThreatHunt onSearch={onSendMessage} disabled={isStreaming} />
-        <TargetedInvestigation onSearch={onSendMessage} disabled={isStreaming} />
+        <DateSearch onSearch={onSendMessage} disabled={huntsDisabled} />
+        <AIThreatHunt onSearch={onSendMessage} disabled={huntsDisabled} />
+        <TargetedInvestigation onSearch={onSendMessage} disabled={huntsDisabled} />
         <WorkflowTrace steps={workflowTrace} />
       </div>
       <div className="flex-none border-t border-border p-3">

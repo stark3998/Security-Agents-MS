@@ -41,6 +41,14 @@ class Settings(BaseSettings):
     AZURE_DEFENDER_CLIENT_SECRET: SecretStr = SecretStr("")
     AZURE_DEFENDER_API_BASE: str = "https://api.security.microsoft.com"
 
+    # SSRF guard: a project's per-source ``defender_api_base`` is only honoured
+    # (and only ever receives a Defender bearer token) when its host is on this
+    # allowlist and it uses https. Comma-separated; defaults to the documented
+    # Microsoft Defender hosts.
+    AZURE_DEFENDER_ALLOWED_HOSTS: str = (
+        "api.security.microsoft.com,api.securitycenter.microsoft.com"
+    )
+
     # AI-runtime detections may query projected/preview Log Analytics tables
     # (ASimAgentEventLogs, AADAgentRiskEvents, AADRiskyAgents) that are not yet
     # GA. When False, those signal arms are skipped and findings degrade.
@@ -49,8 +57,66 @@ class Settings(BaseSettings):
     # JWT audience for Entra ID token validation
     ENTRA_AUDIENCE: str = ""
 
+    # Configurable scope/role enforcement (space/comma separated). After a token
+    # is successfully decoded, if EITHER is non-empty the token must present at
+    # least one required scope OR one required role, else 403. Both empty (the
+    # default) => no enforcement (any valid token is accepted).
+    ENTRA_REQUIRED_SCOPES: str = ""
+    ENTRA_REQUIRED_ROLES: str = ""
+
+    # RBAC: the app role that grants admin (all-projects) access. A user is an
+    # admin iff this value is present in their token ``roles`` claim.
+    ENTRA_ADMIN_ROLE: str = "admin"
+
+    # Rate limiting (per-user sliding window). Defaults are generous and every
+    # test resets the limiter (see tests/conftest.py) so nothing throttles.
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_WRITE_PER_MIN: int = 60
+    RATE_LIMIT_TEST_PER_MIN: int = 20
+    # The one expensive Foundry endpoint (POST /chat drives a real agent run and
+    # spends tokens) gets its own tighter per-user bucket.
+    RATE_LIMIT_CHAT_PER_MIN: int = 20
+
+    # Managed-identity policy. When True, a ``managed_identity`` data source must
+    # supply a ``managed_identity_client_id`` (user-assigned MI); system-assigned
+    # MI is rejected at the write path (422). When False (default), both allowed.
+    REQUIRE_USER_ASSIGNED_MI: bool = False
+
+    # Production CORS allowlist (comma-separated origins). Only applied when NOT
+    # LOCAL_MODE; empty (default) keeps prod locked down (no browser CORS).
+    CORS_ALLOWED_ORIGINS: str = ""
+
+    # Project metadata persistence (Azure Cosmos DB). Defaulted so existing tests
+    # still validate; only required in non-LOCAL_MODE deployments.
+    AZURE_COSMOS_ENDPOINT: str = ""
+    AZURE_COSMOS_DATABASE: str = "secops"
+    AZURE_COSMOS_CONTAINER: str = "projects"
+
+    # Secret storage (Azure Key Vault). Defaulted for the same reason.
+    AZURE_KEY_VAULT_URI: str = ""
+
     # When True: skip all Azure auth; return mock data from every client
     LOCAL_MODE: bool = False
+
+    # Deployment environment. Guards against LOCAL_MODE (which disables auth +
+    # RBAC and returns an all-projects admin mock user) ever running in a
+    # deployed environment: LOCAL_MODE is only permitted when ENVIRONMENT is not
+    # "production". Set ENVIRONMENT=development for local runs (see .env.example).
+    ENVIRONMENT: str = "production"
+
+
+def assert_safe_environment(settings: "Settings") -> None:
+    """Fail fast if LOCAL_MODE is enabled in a deployed (production) environment.
+
+    LOCAL_MODE disables auth entirely and returns an all-projects admin mock user;
+    it must never run in production. Raises :class:`RuntimeError` at startup so a
+    misconfigured Container App refuses to serve rather than exposing every route.
+    """
+    if settings.LOCAL_MODE and settings.ENVIRONMENT == "production":
+        raise RuntimeError(
+            "LOCAL_MODE must not be enabled in production; "
+            "set ENVIRONMENT=development for local runs"
+        )
 
 
 @lru_cache

@@ -1,18 +1,37 @@
 // src/components/layout/AppShell.tsx
 
+import { useState } from "react";
 import { m } from "motion/react";
 import { LeftSidebar } from "./LeftSidebar";
 import { RightPanel } from "./RightPanel";
 import { ThemeToggle } from "./ThemeToggle";
 import { ChatPanel } from "../chat/ChatPanel";
+import { ProjectSwitcher } from "../projects/ProjectSwitcher";
+import { ProjectDrawer, type DrawerMode } from "../projects/ProjectDrawer";
 import { RocketIcon, ShieldIcon } from "../ui/icons";
 import { useSSE } from "../../hooks/useSSE";
 import { useTracker } from "../../hooks/useTracker";
+import { useProject } from "../../context/ProjectProvider";
 
 export function AppShell() {
   const { messages, workflowTrace, isStreaming, error, sendMessage, clearChat, retry } =
     useSSE();
   const tracker = useTracker();
+  const { selectedProjectId } = useProject();
+  const noProject = !selectedProjectId;
+
+  // Config drawer state: closed, creating, or managing a specific project.
+  const [drawer, setDrawer] = useState<{
+    open: boolean;
+    mode: DrawerMode;
+    projectId: string | null;
+  }>({ open: false, mode: "create", projectId: null });
+
+  const openCreate = () =>
+    setDrawer({ open: true, mode: "create", projectId: null });
+  const openManage = (projectId: string | null) =>
+    setDrawer({ open: true, mode: "manage", projectId });
+  const closeDrawer = () => setDrawer((d) => ({ ...d, open: false }));
 
   return (
     <div className="flex h-screen flex-col bg-canvas font-sans text-fg">
@@ -25,6 +44,11 @@ export function AppShell() {
           SecOps{" "}
           <span className="text-muted">Fleet</span>
         </span>
+
+        {/* Project switcher */}
+        <div className="ml-1">
+          <ProjectSwitcher onManage={openManage} onCreate={openCreate} />
+        </div>
 
         {/* Live status pill */}
         <span className="ml-1 hidden items-center gap-1.5 rounded-full border border-severity-low/30 bg-severity-low/10 px-2.5 py-1 text-xs font-medium text-severity-low sm:inline-flex">
@@ -61,6 +85,7 @@ export function AppShell() {
           onSendMessage={sendMessage}
           onClear={clearChat}
           isStreaming={isStreaming}
+          noProject={noProject}
         />
         <main className="min-w-0 flex-1 overflow-hidden">
           <ChatPanel
@@ -69,10 +94,20 @@ export function AppShell() {
             error={error}
             onSendMessage={sendMessage}
             onRetry={retry}
+            noProject={noProject}
+            onCreateProject={openCreate}
           />
         </main>
         <RightPanel tracker={tracker} onInvestigate={sendMessage} />
       </div>
+
+      {/* Project configuration drawer */}
+      <ProjectDrawer
+        open={drawer.open}
+        mode={drawer.mode}
+        projectId={drawer.projectId}
+        onClose={closeDrawer}
+      />
     </div>
   );
 }

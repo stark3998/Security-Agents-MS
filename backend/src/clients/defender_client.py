@@ -16,10 +16,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from typing import TYPE_CHECKING
 
 import httpx
 
 from ..config import Settings
+from ..models.validation import (
+    DEFAULT_DEFENDER_HOSTS,
+    validate_defender_api_base,
+    validate_kql_literal,
+)
+
+if TYPE_CHECKING:
+    from ..models.project import DataSource
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +132,7 @@ class DefenderClient:
     def __init__(self, settings: Settings) -> None:
         self._local_mode = settings.LOCAL_MODE
         self._api_base = settings.AZURE_DEFENDER_API_BASE.rstrip("/")
+        self._allowed_hosts = DEFAULT_DEFENDER_HOSTS
         self._credential = None
         self._http: httpx.AsyncClient | None = None
 
@@ -147,6 +157,45 @@ class DefenderClient:
             )
         else:
             self._credential = DefaultAzureCredential()
+
+    @classmethod
+    def from_data_source(
+        cls,
+        ds: "DataSource",
+        credential: object | None,
+        *,
+        local_mode: bool,
+        allowed_hosts: frozenset[str] = DEFAULT_DEFENDER_HOSTS,
+    ) -> "DefenderClient":
+        """Build a per-project client from a :class:`DataSource` without touching
+        ``__init__(settings)``.
+
+        *credential* is a **sync** credential (its ``get_token`` is invoked inside
+        ``asyncio.to_thread``); ``None`` in ``local_mode``, where the client
+        short-circuits to fixtures.
+
+        The ``defender_api_base`` is validated against *allowed_hosts* (https +
+        allowlisted host) so a Defender bearer token can never be attached to an
+        attacker-controlled or metadata endpoint (SSRF / token exfiltration).
+        """
+        self = cls.__new__(cls)
+        self._local_mode = local_mode
+        self._allowed_hosts = allowed_hosts
+        self._credential = None
+        self._http = None
+
+        if local_mode:
+            # No token is ever attached in LOCAL_MODE; keep a benign default base.
+            self._api_base = (
+                ds.defender_api_base or "https://api.security.microsoft.com"
+            ).rstrip("/")
+            return self
+
+        base = ds.defender_api_base or "https://api.security.microsoft.com"
+        # Fail closed at build time — rejects a bad stored/legacy base too.
+        self._api_base = validate_defender_api_base(base, allowed_hosts)
+        self._credential = credential
+        return self
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -177,9 +226,13 @@ class DefenderClient:
                 return rows
             return _FIXTURE_AI_ALERTS
 
+        # Defence in depth: re-validate the host before minting/attaching a token,
+        # so even a stored/legacy base can never exfiltrate a Defender token.
+        base = validate_defender_api_base(self._api_base, self._allowed_hosts)
+
         token = await self._get_token()
         response = await self._client().post(
-            f"{self._api_base}/api/advancedhunting/run",
+            f"{base}/api/advancedhunting/run",
             json={"Query": kql},
             headers={"Authorization": f"Bearer {token}"},
         )
@@ -198,6 +251,9 @@ class DefenderClient:
 
     async def list_ai_security_alerts(self, category: str | None = None) -> list[dict]:
         """Return Defender-for-AI security alerts, optionally filtered by *category*."""
+        if category:
+            validate_kql_literal(category, "category")
+
         if self._local_mode:
             alerts = _FIXTURE_AI_ALERTS
             if category:
@@ -237,6 +293,9 @@ class DefenderClient:
 
     async def list_threat_intel_indicators(self, value: str | None = None) -> list[dict]:
         """Return active threat-intel indicators, optionally filtered by *value*."""
+        if value:
+            validate_kql_literal(value, "value")
+
         if self._local_mode:
             indicators = [i for i in _FIXTURE_TI_INDICATORS if i.get("IsActive")]
             if value:

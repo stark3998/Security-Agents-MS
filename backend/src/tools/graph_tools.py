@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
+from ..clients.context import current_bundle
 from ..clients.graph_client import GraphClient
 
 logger = logging.getLogger(__name__)
@@ -18,6 +19,16 @@ def init_graph_tools(client: GraphClient) -> None:
     """Inject the shared ``GraphClient`` instance at application startup."""
     global _graph_client
     _graph_client = client
+
+
+def _resolve_graph() -> GraphClient:
+    """Return the per-request project client if a bundle is active, else the
+    module global (unchanged behaviour when no bundle is set)."""
+    bundle = current_bundle()
+    if bundle is not None and bundle.graph is not None:
+        return bundle.graph
+    assert _graph_client is not None, "GraphClient not initialised — call init_graph_tools() first"
+    return _graph_client
 
 
 # ---------------------------------------------------------------------------
@@ -55,12 +66,10 @@ async def get_signin_logs_for_range(
     start_iso and end_iso must be ISO 8601 format, e.g. '2026-06-24T00:00:00Z'.
     Optionally filter to a single user by providing user_upn.
     """
-    assert _graph_client is not None, "GraphClient not initialised — call init_graph_tools() first"
-
     start = datetime.fromisoformat(start_iso.replace("Z", "+00:00")).replace(tzinfo=timezone.utc)
     end = datetime.fromisoformat(end_iso.replace("Z", "+00:00")).replace(tzinfo=timezone.utc)
 
-    logs = await _graph_client.get_signin_logs(start, end, user_upn=user_upn)
+    logs = await _resolve_graph().get_signin_logs(start, end, user_upn=user_upn)
     logs = logs[:50]
 
     rows: list[dict] = []
@@ -88,9 +97,7 @@ async def get_signin_logs_for_range(
 
 async def get_risky_users_summary() -> str:
     """Fetch users flagged as high-risk by Entra ID Identity Protection. Returns a Markdown table."""
-    assert _graph_client is not None, "GraphClient not initialised — call init_graph_tools() first"
-
-    users = await _graph_client.get_risky_users(risk_level="high")
+    users = await _resolve_graph().get_risky_users(risk_level="high")
     rows = [
         {
             "User": u.get("userPrincipalName", ""),
@@ -109,15 +116,14 @@ async def get_privilege_audit_logs(start_iso: str, end_iso: str) -> str:
 
     start_iso and end_iso must be ISO 8601 format, e.g. '2026-06-24T00:00:00Z'.
     """
-    assert _graph_client is not None, "GraphClient not initialised — call init_graph_tools() first"
-
     start = datetime.fromisoformat(start_iso.replace("Z", "+00:00")).replace(tzinfo=timezone.utc)
     end = datetime.fromisoformat(end_iso.replace("Z", "+00:00")).replace(tzinfo=timezone.utc)
 
+    graph = _resolve_graph()
     # Privileged categories to fetch
     all_entries: list[dict] = []
     for category in ("RoleManagement", "ApplicationManagement", "Policy"):
-        entries = await _graph_client.get_audit_logs(start, end, category=category)
+        entries = await graph.get_audit_logs(start, end, category=category)
         all_entries.extend(entries)
 
     rows: list[dict] = []

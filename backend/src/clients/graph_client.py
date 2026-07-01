@@ -3,8 +3,12 @@
 
 import logging
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 from ..config import Settings
+
+if TYPE_CHECKING:
+    from ..models.project import DataSource
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +103,35 @@ class GraphClient:
             credentials=credential,
             scopes=["https://graph.microsoft.com/.default"],
         )
+
+    @classmethod
+    def from_data_source(
+        cls,
+        ds: "DataSource",
+        credential: object | None,
+        *,
+        local_mode: bool,
+    ) -> "GraphClient":
+        """Build a per-project client from a :class:`DataSource` without touching
+        ``__init__(settings)``.
+
+        *credential* is built by :func:`clients.credentials.build_credential`
+        (``None`` in ``local_mode``, where the client short-circuits to fixtures).
+        """
+        self = cls.__new__(cls)
+        self._local_mode = local_mode
+        self._graph = None
+
+        if local_mode:
+            return self
+
+        from msgraph import GraphServiceClient  # type: ignore[import-untyped]
+
+        self._graph = GraphServiceClient(  # type: ignore[assignment]
+            credentials=credential,
+            scopes=["https://graph.microsoft.com/.default"],
+        )
+        return self
 
     # ------------------------------------------------------------------
     # Public API

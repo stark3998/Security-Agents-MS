@@ -8,10 +8,14 @@ import json
 import logging
 import random
 from collections.abc import AsyncGenerator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from ..clients.context import reset_bundle, set_bundle
 from .event_bridge import AppSSEEvent, translate
 from .fixtures import select_fixture_scenario
+
+if TYPE_CHECKING:
+    from ..clients.bundle import ProjectClientBundle
 
 logger = logging.getLogger(__name__)
 
@@ -34,43 +38,55 @@ async def stream_agent_run(
     orchestrator_id: str | None,
     local_mode: bool = False,
     user_message: str = "",
+    bundle: "ProjectClientBundle | None" = None,
 ) -> AsyncGenerator[str, None]:
     """Yield SSE-formatted strings from an agent run.
 
     In ``local_mode`` replays a canned fixture stream (selected by *user_message*)
     so the frontend works without Azure credentials.
+
+    *bundle* is the per-project client bundle. It is set on the request-scoped
+    ContextVar as the **first** action here (before any ``asyncio.create_task`` /
+    ``asyncio.to_thread``, which snapshot the context) and reset in ``finally``,
+    so the shared fleet's data tools resolve *this* project's clients with no
+    cross-request bleed. ``bundle=None`` (the default) leaves the ContextVar
+    untouched, so existing streaming tests are unchanged.
     """
-    if local_mode:
-        async for chunk in _fixture_sse_stream(user_message):
-            yield chunk
-        return
+    token = set_bundle(bundle)
+    try:
+        if local_mode:
+            async for chunk in _fixture_sse_stream(user_message):
+                yield chunk
+            return
 
-    loop = asyncio.get_event_loop()
-    queue: asyncio.Queue[AppSSEEvent | None] = asyncio.Queue()
+        loop = asyncio.get_event_loop()
+        queue: asyncio.Queue[AppSSEEvent | None] = asyncio.Queue()
 
-    def _sync_stream() -> None:
-        try:
-            with agents_client.runs.stream(
-                thread_id=thread_id, agent_id=orchestrator_id
-            ) as stream:
-                for event_type, event_data, _ in stream:
-                    app_event = translate(event_type, event_data)
-                    if app_event:
-                        loop.call_soon_threadsafe(queue.put_nowait, app_event)
-        except Exception as exc:
-            logger.error("Stream error: %s", exc, exc_info=True)
-        finally:
-            loop.call_soon_threadsafe(queue.put_nowait, None)
+        def _sync_stream() -> None:
+            try:
+                with agents_client.runs.stream(
+                    thread_id=thread_id, agent_id=orchestrator_id
+                ) as stream:
+                    for event_type, event_data, _ in stream:
+                        app_event = translate(event_type, event_data)
+                        if app_event:
+                            loop.call_soon_threadsafe(queue.put_nowait, app_event)
+            except Exception as exc:
+                logger.error("Stream error: %s", exc, exc_info=True)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, None)
 
-    asyncio.create_task(asyncio.to_thread(_sync_stream))
+        asyncio.create_task(asyncio.to_thread(_sync_stream))
 
-    while True:
-        event = await queue.get()
-        if event is None:
-            break
-        yield f"event: {event.type}\ndata: {json.dumps(event.payload)}\n\n"
+        while True:
+            event = await queue.get()
+            if event is None:
+                break
+            yield f"event: {event.type}\ndata: {json.dumps(event.payload)}\n\n"
 
-    yield "event: done\ndata: {}\n\n"
+        yield "event: done\ndata: {}\n\n"
+    finally:
+        reset_bundle(token)
 
 
 async def _fixture_sse_stream(user_message: str = "") -> AsyncGenerator[str, None]:

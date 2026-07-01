@@ -13,11 +13,14 @@ logger = logging.getLogger(__name__)
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
-# Mock identity used when LOCAL_MODE is enabled
+# Mock identity used when LOCAL_MODE is enabled. Granted the ``admin`` role so
+# local dev can manage every project; ``oid`` stays stable across the app.
 _MOCK_USER = UserContext(
     upn="dev-user@contoso.com",
     oid="00000000-0000-0000-0000-000000000001",
     tid="00000000-0000-0000-0000-000000000000",
+    roles=["admin"],
+    scopes=[],
 )
 
 

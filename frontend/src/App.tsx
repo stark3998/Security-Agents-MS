@@ -3,6 +3,7 @@
 import { LazyMotion, MotionConfig, domAnimation } from "motion/react";
 import { AuthProvider } from "./auth/authProvider";
 import { AppShell } from "./components/layout/AppShell";
+import { ProjectProvider } from "./context/ProjectProvider";
 import { ThemeProvider } from "./theme/ThemeProvider";
 import "./index.css";
 
@@ -17,7 +18,9 @@ export function App() {
       <LazyMotion features={domAnimation} strict>
         <MotionConfig reducedMotion="user">
           <AuthProvider>
-            <AppShell />
+            <ProjectProvider>
+              <AppShell />
+            </ProjectProvider>
           </AuthProvider>
         </MotionConfig>
       </LazyMotion>

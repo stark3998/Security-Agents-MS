@@ -5,6 +5,10 @@ services:
       - "8000:8000"
     env_file:
       - .env
+    # Local runs use LOCAL_MODE (auth disabled); the startup guard requires a
+    # non-production ENVIRONMENT, so pin it here for docker-compose dev runs.
+    environment:
+      ENVIRONMENT: development
     volumes:
       - ./backend/src:/app/src
     command: uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload

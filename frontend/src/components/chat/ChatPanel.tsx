@@ -5,7 +5,7 @@ import { AnimatePresence, m } from "motion/react";
 import { MessageBubble } from "./MessageBubble";
 import { InputBar } from "./InputBar";
 import { ThinkingIndicator } from "./ThinkingIndicator";
-import { AlertIcon, ArrowDownIcon, RetryIcon, ShieldIcon } from "../ui/icons";
+import { AlertIcon, ArrowDownIcon, PlusIcon, RetryIcon, ShieldIcon } from "../ui/icons";
 import type { Message } from "../../types/events";
 
 interface Props {
@@ -15,6 +15,10 @@ interface Props {
   error?: string | null;
   onSendMessage: (msg: string) => void;
   onRetry?: () => void;
+  /** True when no project is selected — blocks input and surfaces a CTA. */
+  noProject?: boolean;
+  /** Opens the drawer in create mode from the welcome hero CTA. */
+  onCreateProject?: () => void;
 }
 
 const TRY_PROMPTS = [
@@ -32,6 +36,8 @@ export function ChatPanel({
   error,
   onSendMessage,
   onRetry,
+  noProject = false,
+  onCreateProject,
 }: Props) {
   const scrollRef = useRef<HTMLElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -102,7 +108,12 @@ export function ChatPanel({
         className="flex-1 overflow-y-auto px-8 py-6"
       >
         {messages.length === 0 ? (
-          <WelcomeHero onSendMessage={onSendMessage} isStreaming={isStreaming} />
+          <WelcomeHero
+            onSendMessage={onSendMessage}
+            isStreaming={isStreaming}
+            noProject={noProject}
+            onCreateProject={onCreateProject}
+          />
         ) : (
           <div className="mx-auto flex max-w-3xl flex-col gap-5">
             <AnimatePresence initial={false}>
@@ -146,7 +157,11 @@ export function ChatPanel({
         )}
       </AnimatePresence>
 
-      <InputBar onSend={onSendMessage} disabled={isStreaming} />
+      <InputBar
+        onSend={onSendMessage}
+        disabled={isStreaming}
+        noProject={noProject}
+      />
     </div>
   );
 }
@@ -195,9 +210,16 @@ function ErrorBubble({ message, onRetry }: ErrorBubbleProps) {
 interface HeroProps {
   onSendMessage: (msg: string) => void;
   isStreaming: boolean;
+  noProject: boolean;
+  onCreateProject?: () => void;
 }
 
-function WelcomeHero({ onSendMessage, isStreaming }: HeroProps) {
+function WelcomeHero({
+  onSendMessage,
+  isStreaming,
+  noProject,
+  onCreateProject,
+}: HeroProps) {
   return (
     <div className="flex h-full flex-col items-center justify-center text-center">
       <m.div
@@ -222,23 +244,44 @@ function WelcomeHero({ onSendMessage, isStreaming }: HeroProps) {
           threat detection (prompt injection, jailbreak, AI cost abuse, malicious
           models), tagged to MITRE ATLAS &amp; OWASP LLM.
         </p>
-        <div className="mx-auto mt-6 flex max-w-lg flex-wrap justify-center gap-2">
-          {TRY_PROMPTS.map((prompt, i) => (
+        {noProject ? (
+          <div className="mx-auto mt-6 flex flex-col items-center gap-2">
             <m.button
-              key={prompt}
-              onClick={() => onSendMessage(prompt)}
-              disabled={isStreaming}
+              type="button"
+              onClick={onCreateProject}
               initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
-              transition={{ delay: 0.15 + i * 0.08, duration: 0.25 }}
+              transition={{ delay: 0.15, duration: 0.25 }}
               whileHover={{ y: -2 }}
               whileTap={{ scale: 0.96 }}
-              className="rounded-full border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-primary/50 hover:bg-primary/5 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-fg transition-opacity hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-canvas"
             >
-              {prompt}
+              <PlusIcon width={16} height={16} />
+              Create a project
             </m.button>
-          ))}
-        </div>
+            <p className="text-xs text-muted">
+              Select or create a project to run the fleet.
+            </p>
+          </div>
+        ) : (
+          <div className="mx-auto mt-6 flex max-w-lg flex-wrap justify-center gap-2">
+            {TRY_PROMPTS.map((prompt, i) => (
+              <m.button
+                key={prompt}
+                onClick={() => onSendMessage(prompt)}
+                disabled={isStreaming}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 0.15 + i * 0.08, duration: 0.25 }}
+                whileHover={{ y: -2 }}
+                whileTap={{ scale: 0.96 }}
+                className="rounded-full border border-border bg-surface px-3 py-1.5 text-xs font-medium text-fg transition-colors hover:border-primary/50 hover:bg-primary/5 disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+              >
+                {prompt}
+              </m.button>
+            ))}
+          </div>
+        )}
       </m.div>
     </div>
   );

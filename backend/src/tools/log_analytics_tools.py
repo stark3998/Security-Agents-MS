@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 from datetime import timedelta
 
+from ..clients.context import current_bundle
 from ..clients.log_analytics_client import LogAnalyticsClient
 
 logger = logging.getLogger(__name__)
@@ -19,6 +20,22 @@ def init_log_analytics_tools(client: LogAnalyticsClient) -> None:
     """Inject the shared ``LogAnalyticsClient`` instance at application startup."""
     global _log_analytics_client
     _log_analytics_client = client
+
+
+def _resolve_la() -> LogAnalyticsClient:
+    """Return the per-request project client if a bundle is active, else the
+    module global.
+
+    With no bundle set (every current test + LOCAL_MODE default), this returns the
+    ``init_log_analytics_tools()`` global — behaviour is unchanged.
+    """
+    bundle = current_bundle()
+    if bundle is not None and bundle.log_analytics is not None:
+        return bundle.log_analytics
+    assert _log_analytics_client is not None, (
+        "LogAnalyticsClient not initialised — call init_log_analytics_tools() first"
+    )
+    return _log_analytics_client
 
 
 # ---------------------------------------------------------------------------
@@ -72,9 +89,6 @@ async def safe_query_signin_logs(
     The full table query is constructed server-side.
     hours_back: number of hours to look back (max 168 = 7 days).
     """
-    assert _log_analytics_client is not None, (
-        "LogAnalyticsClient not initialised — call init_log_analytics_tools() first"
-    )
     _guard_kql(where_clause)
 
     hours_back = min(hours_back, 168)
@@ -86,7 +100,7 @@ async def safe_query_signin_logs(
 | order by TimeGenerated desc
 | limit 100"""
 
-    rows = await _log_analytics_client.query(kql, timedelta(hours=hours_back))
+    rows = await _resolve_la().query(kql, timedelta(hours=hours_back))
     return _rows_to_markdown(rows)
 
 
@@ -98,10 +112,6 @@ async def query_security_alerts(
 
     severity: 'High', 'Medium', 'Low', or None for all.
     """
-    assert _log_analytics_client is not None, (
-        "LogAnalyticsClient not initialised — call init_log_analytics_tools() first"
-    )
-
     hours_back = min(hours_back, 168)
     severity_filter = f'| where AlertSeverity == "{severity}"' if severity else ""
 
@@ -112,7 +122,7 @@ async def query_security_alerts(
 | order by TimeGenerated desc
 | limit 50"""
 
-    rows = await _log_analytics_client.query(kql, timedelta(hours=hours_back))
+    rows = await _resolve_la().query(kql, timedelta(hours=hours_back))
     return _rows_to_markdown(rows)
 
 
@@ -122,10 +132,6 @@ async def query_mfa_events(hours_back: int = 24) -> str:
     Identifies accounts using single-factor auth where MFA is expected, and
     users with high MFA push-denial volume in the lookback window.
     """
-    assert _log_analytics_client is not None, (
-        "LogAnalyticsClient not initialised — call init_log_analytics_tools() first"
-    )
-
     hours_back = min(hours_back, 168)
 
     kql = f"""SigninLogs
@@ -137,5 +143,5 @@ async def query_mfa_events(hours_back: int = 24) -> str:
 | where AttemptCount > 3
 | order by AttemptCount desc"""
 
-    rows = await _log_analytics_client.query(kql, timedelta(hours=hours_back))
+    rows = await _resolve_la().query(kql, timedelta(hours=hours_back))
     return _rows_to_markdown(rows)

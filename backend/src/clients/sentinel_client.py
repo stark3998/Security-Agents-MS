@@ -3,10 +3,15 @@
 
 import asyncio
 import logging
+from typing import TYPE_CHECKING
 
 import httpx
 
 from ..config import Settings
+from ..models.validation import validate_sentinel_config
+
+if TYPE_CHECKING:
+    from ..models.project import DataSource
 
 logger = logging.getLogger(__name__)
 
@@ -91,11 +96,45 @@ class SentinelClient:
 
         self._credential = DefaultAzureCredential()
 
+    @classmethod
+    def from_data_source(
+        cls,
+        ds: "DataSource",
+        credential: object | None,
+        *,
+        local_mode: bool,
+    ) -> "SentinelClient":
+        """Build a per-project client from a :class:`DataSource` without touching
+        ``__init__(settings)``.
+
+        *credential* is a **sync** credential (its ``get_token`` is invoked inside
+        ``asyncio.to_thread``); ``None`` in ``local_mode``, where the client
+        short-circuits to fixtures.
+        """
+        self = cls.__new__(cls)
+        self._local_mode = local_mode
+        self._sub_id = ds.subscription_id or ""
+        self._rg = ds.resource_group or ""
+        self._workspace = ds.workspace_name or ""
+        self._credential = None
+        self._http = None
+
+        if local_mode:
+            return self
+
+        # Fail closed at build time — these are interpolated into an ARM URL.
+        validate_sentinel_config(self._sub_id, self._rg, self._workspace)
+        self._credential = credential
+        return self
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
     def _base_url(self) -> str:
+        # Defence in depth: re-validate before building the ARM URL, so even a
+        # stored/legacy document cannot inject into management.azure.com.
+        validate_sentinel_config(self._sub_id, self._rg, self._workspace)
         return (
             f"https://management.azure.com/subscriptions/{self._sub_id}"
             f"/resourceGroups/{self._rg}"
