@@ -1,170 +1,118 @@
-"""Streaming tests: SSE event bridge translation and fixture stream."""
+"""Streaming tests: Content-based SSE translation and the LOCAL_MODE fixture stream."""
 
 from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import pytest
+from agent_framework import Content
 
 
 # ---------------------------------------------------------------------------
-# AppSSEEvent translation
+# Helpers
 # ---------------------------------------------------------------------------
 
 
-def _make_tool_call_step(tool_name: str):
-    """Build a minimal fake AgentStreamEvent run-step object for tool calls."""
-    tc = SimpleNamespace(
-        function=SimpleNamespace(name=tool_name, output=None)
-    )
-    step = SimpleNamespace(
-        step_details=SimpleNamespace(tool_calls=[tc])
-    )
-    return step
+def _update(*contents):
+    """Wrap Content items in a minimal AgentResponseUpdate stand-in."""
+    return SimpleNamespace(contents=list(contents))
 
 
-def _make_message_delta(text: str):
-    chunk = SimpleNamespace(
-        delta=SimpleNamespace(
-            content=[
-                SimpleNamespace(text=SimpleNamespace(value=text))
-            ]
-        )
-    )
-    return chunk
+def _call(name: str, call_id: str = "c1", arguments=None):
+    return Content.from_function_call(call_id=call_id, name=name, arguments=arguments or {})
 
 
-def _make_completed_message(text: str):
-    msg = SimpleNamespace(
-        content=[
-            SimpleNamespace(text=SimpleNamespace(value=text))
-        ]
-    )
-    return msg
+def _result(result, call_id: str = "c1"):
+    return Content.from_function_result(call_id=call_id, result=result)
 
 
-class FakeAgentStreamEvent:
-    """Minimal stand-in for AgentStreamEvent without the SDK installed."""
-
-    THREAD_RUN_STEP_CREATED = "THREAD_RUN_STEP_CREATED"
-    THREAD_RUN_STEP_COMPLETED = "THREAD_RUN_STEP_COMPLETED"
-    THREAD_MESSAGE_DELTA = "THREAD_MESSAGE_DELTA"
-    THREAD_MESSAGE_COMPLETED = "THREAD_MESSAGE_COMPLETED"
+# ---------------------------------------------------------------------------
+# translate_update — tool calls, agent transfers, results, text
+# ---------------------------------------------------------------------------
 
 
-@pytest.fixture(autouse=True)
-def patch_agent_stream_event(monkeypatch):
-    """Replace the real SDK AgentStreamEvent with the fake so tests run without azure-ai-agents."""
-    monkeypatch.setattr(
-        "src.streaming.event_bridge.AgentStreamEvent",
-        FakeAgentStreamEvent,
-        raising=False,
-    )
+def test_translate_tool_call():
+    from src.streaming.event_bridge import translate_update
+
+    events = translate_update(_update(_call("safe_query_signin_logs")), {})
+    assert len(events) == 1
+    assert events[0].type == "tool_call"
+    assert events[0].payload["tool"] == "safe_query_signin_logs"
 
 
-def test_translate_tool_call_step():
-    from src.streaming.event_bridge import translate, AppSSEEvent
-    step = _make_tool_call_step("safe_query_signin_logs")
+def test_translate_agent_routing_transfer():
+    from src.streaming.event_bridge import translate_update
 
-    with __import__("unittest.mock", fromlist=["patch"]).patch(
-        "src.streaming.event_bridge.AgentStreamEvent", FakeAgentStreamEvent
-    ):
-        result = translate(FakeAgentStreamEvent.THREAD_RUN_STEP_CREATED, step)
-
-    assert result is not None
-    assert result.type == "tool_call"
-    assert result.payload["tool"] == "safe_query_signin_logs"
+    events = translate_update(_update(_call("call_triage_agent")), {})
+    assert events[0].type == "agent_transfer"
+    assert events[0].payload["to"] == "TriageAgent"
+    assert events[0].payload["from"] == "OrchestratorAgent"
 
 
-def test_translate_agent_routing_step():
-    """A tool whose name contains 'agent' should produce an agent_transfer event."""
-    from src.streaming.event_bridge import translate
+def test_translate_correlation_routing():
+    from src.streaming.event_bridge import translate_update
 
-    step = _make_tool_call_step("call_triage_agent")
-
-    with __import__("unittest.mock", fromlist=["patch"]).patch(
-        "src.streaming.event_bridge.AgentStreamEvent", FakeAgentStreamEvent
-    ):
-        result = translate(FakeAgentStreamEvent.THREAD_RUN_STEP_CREATED, step)
-
-    assert result is not None
-    assert result.type == "agent_transfer"
-    assert result.payload["to"] == "TriageAgent"
-    assert result.payload["from"] == "OrchestratorAgent"
+    events = translate_update(_update(_call("call_correlation_agent")), {})
+    assert events[0].payload["to"] == "CorrelationAgent"
 
 
-def test_translate_completed_step_produces_tool_result():
-    from src.streaming.event_bridge import translate
+def test_translate_airuntime_routing():
+    from src.streaming.event_bridge import translate_update
 
-    tc = SimpleNamespace(
-        function=SimpleNamespace(name="get_risky_users_summary", output="2 risky users found")
-    )
-    step = SimpleNamespace(step_details=SimpleNamespace(tool_calls=[tc]))
-
-    with __import__("unittest.mock", fromlist=["patch"]).patch(
-        "src.streaming.event_bridge.AgentStreamEvent", FakeAgentStreamEvent
-    ):
-        result = translate(FakeAgentStreamEvent.THREAD_RUN_STEP_COMPLETED, step)
-
-    assert result is not None
-    assert result.type == "tool_result"
-    assert result.payload["tool"] == "get_risky_users_summary"
-    assert "risky users" in result.payload["result_summary"]
+    events = translate_update(_update(_call("call_ai_runtime_agent")), {})
+    assert events[0].payload["to"] == "AIRuntimeAgent"
 
 
-def test_translate_tool_result_truncates_long_output():
-    from src.streaming.event_bridge import translate
+def test_translate_function_result_uses_pending_name():
+    from src.streaming.event_bridge import translate_update
 
-    long_output = "x" * 500
-    tc = SimpleNamespace(function=SimpleNamespace(name="some_tool", output=long_output))
-    step = SimpleNamespace(step_details=SimpleNamespace(tool_calls=[tc]))
+    pending: dict[str, str] = {}
+    translate_update(_update(_call("get_risky_users_summary", call_id="x1")), pending)
+    events = translate_update(_update(_result("2 risky users found", call_id="x1")), pending)
 
-    with __import__("unittest.mock", fromlist=["patch"]).patch(
-        "src.streaming.event_bridge.AgentStreamEvent", FakeAgentStreamEvent
-    ):
-        result = translate(FakeAgentStreamEvent.THREAD_RUN_STEP_COMPLETED, step)
-
-    assert result is not None
-    assert len(result.payload["result_summary"]) <= 203  # 200 chars + "..."
+    assert events[0].type == "tool_result"
+    assert events[0].payload["tool"] == "get_risky_users_summary"
+    assert "risky users" in events[0].payload["result_summary"]
 
 
-def test_translate_message_delta():
-    from src.streaming.event_bridge import translate
+def test_translate_result_truncates_long_output():
+    from src.streaming.event_bridge import translate_update
 
-    chunk = _make_message_delta("Analyzing sign-in logs...")
-
-    with __import__("unittest.mock", fromlist=["patch"]).patch(
-        "src.streaming.event_bridge.AgentStreamEvent", FakeAgentStreamEvent
-    ):
-        result = translate(FakeAgentStreamEvent.THREAD_MESSAGE_DELTA, chunk)
-
-    assert result is not None
-    assert result.type == "agent_message"
-    assert result.payload["text"] == "Analyzing sign-in logs..."
+    pending = {"x2": "some_tool"}
+    events = translate_update(_update(_result("x" * 500, call_id="x2")), pending)
+    assert len(events[0].payload["result_summary"]) <= 203
 
 
-def test_translate_completed_message():
-    from src.streaming.event_bridge import translate
+def test_translate_agent_result_is_suppressed():
+    """A delegation's function_result must not surface as a tool_result."""
+    from src.streaming.event_bridge import translate_update
 
-    msg = _make_completed_message("## Executive Summary\n\nAll clear.")
-
-    with __import__("unittest.mock", fromlist=["patch"]).patch(
-        "src.streaming.event_bridge.AgentStreamEvent", FakeAgentStreamEvent
-    ):
-        result = translate(FakeAgentStreamEvent.THREAD_MESSAGE_COMPLETED, msg)
-
-    assert result is not None
-    assert result.type == "done"
-    assert "Executive Summary" in result.payload["response"]
+    pending = {"x3": "call_triage_agent"}
+    events = translate_update(_update(_result("triage brief", call_id="x3")), pending)
+    assert events == []
 
 
-def test_translate_returns_none_for_unknown_event():
-    from src.streaming.event_bridge import translate
+def test_translate_text_message():
+    from src.streaming.event_bridge import translate_update
 
-    result = translate("UNKNOWN_EVENT_TYPE", SimpleNamespace())
-    assert result is None
+    events = translate_update(_update(Content.from_text("Analyzing sign-in logs...")), {})
+    assert events[0].type == "agent_message"
+    assert events[0].payload["text"] == "Analyzing sign-in logs..."
+
+
+def test_translate_approval_gated_tool_emits_approval_required():
+    from src.streaming.event_bridge import translate_update
+
+    events = translate_update(_update(_call("isolate_device", arguments={"device_id": "abc"})), {})
+    assert events[0].type == "approval_required"
+    assert events[0].payload["tool"] == "isolate_device"
+
+
+def test_translate_empty_update_returns_no_events():
+    from src.streaming.event_bridge import translate_update
+
+    assert translate_update(_update(), {}) == []
 
 
 # ---------------------------------------------------------------------------
@@ -172,29 +120,70 @@ def test_translate_returns_none_for_unknown_event():
 # ---------------------------------------------------------------------------
 
 
+def _parse_chunk(chunk: str):
+    event_type = None
+    data = None
+    for line in chunk.strip().split("\n"):
+        if line.startswith("event: "):
+            event_type = line[7:].strip()
+        if line.startswith("data: "):
+            data = json.loads(line[6:].strip())
+    return event_type, data
+
+
 @pytest.mark.asyncio
 async def test_fixture_stream_event_order():
-    """The fixture stream must produce events in the expected order."""
     from src.streaming.sse_router import stream_agent_run
 
     collected = []
-    async for chunk in stream_agent_run(None, None, None, local_mode=True):
+    async for chunk in stream_agent_run(None, local_mode=True):
         if not chunk.strip():
             continue
-        lines = chunk.strip().split("\n")
-        event_type = None
-        data = None
-        for line in lines:
-            if line.startswith("event: "):
-                event_type = line[7:].strip()
-            if line.startswith("data: "):
-                data = json.loads(line[6:].strip())
+        event_type, data = _parse_chunk(chunk)
         if event_type:
             collected.append((event_type, data))
 
     event_types = [e[0] for e in collected]
+    assert event_types[0] == "agent_transfer"
+    assert "done" in event_types
+    assert "tool_call" in event_types
+    assert "tool_result" in event_types
+    assert event_types.index("tool_call") < event_types.index("tool_result")
 
-    # Must start with agent_transfer and end with done
+
+@pytest.mark.asyncio
+async def test_fixture_stream_done_payload_has_response():
+    from src.streaming.sse_router import stream_agent_run
+
+    done_payload = None
+    async for chunk in stream_agent_run(None, local_mode=True):
+        if "event: done" in chunk:
+            _, done_payload = _parse_chunk(chunk)
+            break
+
+    assert done_payload is not None
+    response = done_payload.get("response", "")
+    assert len(response) > 0
+    assert "Findings" in response or "Executive Summary" in response
+
+
+async def _collect_scenario(user_message: str):
+    from src.streaming.sse_router import stream_agent_run
+
+    collected = []
+    async for chunk in stream_agent_run(None, user_message, local_mode=True):
+        if not chunk.strip():
+            continue
+        event_type, data = _parse_chunk(chunk)
+        if event_type:
+            collected.append((event_type, data))
+    return collected
+
+
+@pytest.mark.asyncio
+async def test_scenario_stream_starts_and_completes():
+    collected = await _collect_scenario("hunt AI threats")
+    event_types = [e[0] for e in collected]
     assert event_types[0] == "agent_transfer"
     assert "done" in event_types
 
@@ -206,71 +195,9 @@ async def test_fixture_stream_event_order():
     assert tool_call_idx < tool_result_idx
 
 
-@pytest.mark.asyncio
-async def test_fixture_stream_done_payload_has_response():
-    """The 'done' event must carry a non-empty 'response' field."""
-    from src.streaming.sse_router import stream_agent_run
-
-    done_payload = None
-    async for chunk in stream_agent_run(None, None, None, local_mode=True):
-        if "event: done" in chunk:
-            for line in chunk.split("\n"):
-                if line.startswith("data: "):
-                    done_payload = json.loads(line[6:])
-            break
-
-    assert done_payload is not None
-    response = done_payload.get("response", "")
-    assert len(response) > 0
-    assert "Findings" in response or "Executive Summary" in response
-
-
 # ---------------------------------------------------------------------------
-# New agent routing names + scenario-selectable fixture streams
+# Scenario-selectable fixture streams
 # ---------------------------------------------------------------------------
-
-
-def test_translate_correlation_routing_step():
-    from src.streaming.event_bridge import translate
-
-    step = _make_tool_call_step("call_correlation_agent")
-    with patch("src.streaming.event_bridge.AgentStreamEvent", FakeAgentStreamEvent):
-        result = translate(FakeAgentStreamEvent.THREAD_RUN_STEP_CREATED, step)
-
-    assert result is not None
-    assert result.payload["to"] == "CorrelationAgent"
-
-
-def test_translate_airuntime_routing_step():
-    from src.streaming.event_bridge import translate
-
-    step = _make_tool_call_step("call_ai_runtime_agent")
-    with patch("src.streaming.event_bridge.AgentStreamEvent", FakeAgentStreamEvent):
-        result = translate(FakeAgentStreamEvent.THREAD_RUN_STEP_CREATED, step)
-
-    assert result is not None
-    assert result.payload["to"] == "AIRuntimeAgent"
-
-
-async def _collect_scenario(user_message: str):
-    from src.streaming.sse_router import stream_agent_run
-
-    collected = []
-    async for chunk in stream_agent_run(
-        None, None, None, local_mode=True, user_message=user_message
-    ):
-        if not chunk.strip():
-            continue
-        event_type = None
-        data = None
-        for line in chunk.strip().split("\n"):
-            if line.startswith("event: "):
-                event_type = line[7:].strip()
-            if line.startswith("data: "):
-                data = json.loads(line[6:].strip())
-        if event_type:
-            collected.append((event_type, data))
-    return collected
 
 
 @pytest.mark.asyncio
@@ -349,7 +276,7 @@ async def test_streamed_deltas_concatenate_to_done_response(user_message):
 @pytest.mark.asyncio
 async def test_no_new_event_types_introduced():
     """Streaming the report must not add event types beyond the SSE contract."""
-    allowed = {"agent_transfer", "tool_call", "tool_result", "agent_message", "done"}
+    allowed = {"agent_transfer", "tool_call", "tool_result", "agent_message", "done", "approval_required"}
     collected = await _collect_scenario("correlate all signals")
     assert {t for t, _ in collected} <= allowed
 

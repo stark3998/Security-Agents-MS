@@ -141,7 +141,7 @@ def local_app_client(local_settings):
     import path can never reach Azure during tests.
     """
     with (
-        patch("src.clients.foundry_client.AgentsClient", MagicMock(), create=True),
+        patch("src.clients.foundry_client.FoundryChatClient", MagicMock(), create=True),
         patch("src.clients.graph_client.GraphServiceClient", MagicMock(), create=True),
         patch("src.clients.log_analytics_client.LogsQueryClient", MagicMock(), create=True),
         patch("src.persistence.repository.CosmosClient", MagicMock(), create=True),

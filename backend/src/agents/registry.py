@@ -1,11 +1,17 @@
 # src/agents/registry.py
-"""Agent registry — creates and tears down all Azure AI Foundry agents at startup/shutdown."""
+"""Agent registry — builds the Foundry agent fleet from the Microsoft Agent Framework.
+
+Agents are created client-side from a single ``FoundryChatClient`` via
+``as_agent(...)``. The orchestrator delegates to specialists exposed as tools
+(``as_tool``) and fans out via Agent Framework orchestrations (Concurrent/Sequential).
+In ``LOCAL_MODE`` no agents are built; the chat route serves a fixture stream.
+"""
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from pathlib import Path
+from typing import Any
 
 from ..clients.foundry_client import FoundryClient
 from ..config import Settings
@@ -25,32 +31,23 @@ def load_prompt(name: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Sub-agent runner (used by orchestrator routing tools)
+# Concurrent fan-in helper
 # ---------------------------------------------------------------------------
 
 
-async def _run_sub_agent(foundry: FoundryClient, agent_id: str, task: str) -> str:
-    """Synchronously run a sub-agent thread and return the last agent message."""
-
-    def _sync_run() -> str:
-        from azure.ai.agents.models import MessageRole  # type: ignore[import-untyped]
-
-        thread = foundry.agents.threads.create()
-        foundry.agents.messages.create(
-            thread_id=thread.id, role=MessageRole.USER, content=task
-        )
-        foundry.agents.runs.create_and_process(
-            thread_id=thread.id, agent_id=agent_id
-        )
-        messages = foundry.agents.messages.list(thread_id=thread.id)
-        for msg in messages:
-            if msg.role == MessageRole.AGENT:
-                for part in msg.content:
-                    if hasattr(part, "text"):
-                        return part.text.value  # type: ignore[no-any-return]
-        return "No response from agent."
-
-    return await asyncio.to_thread(_sync_run)
+def _merge_outputs(labels: list[str], outputs: list[Any]) -> str:
+    """Render a list of workflow outputs as one Markdown brief (one section each)."""
+    sections: list[str] = []
+    for i, out in enumerate(outputs):
+        label = labels[i] if i < len(labels) else f"Agent {i + 1}"
+        text = getattr(out, "text", None)
+        if text is None:
+            if isinstance(out, (list, tuple)):
+                text = "\n\n".join(str(getattr(m, "text", m)) for m in out)
+            else:
+                text = str(out)
+        sections.append(f"## {label}\n\n{text}")
+    return "\n\n".join(sections)
 
 
 # ---------------------------------------------------------------------------
@@ -59,10 +56,10 @@ async def _run_sub_agent(foundry: FoundryClient, agent_id: str, task: str) -> st
 
 
 class AgentRegistry:
-    """Singleton that owns the lifecycle of all Foundry agents.
+    """Owns the client-side agent fleet.
 
-    Call ``initialize()`` on startup and ``cleanup()`` on shutdown.
-    In ``LOCAL_MODE`` all agent IDs are synthetic and no SDK calls are made.
+    Call ``initialize()`` on startup and ``cleanup()`` on shutdown. In
+    ``LOCAL_MODE`` no agents are built (the chat route replays fixtures).
     """
 
     _AGENT_NAMES = [
@@ -78,18 +75,16 @@ class AgentRegistry:
     def __init__(self, foundry: FoundryClient, settings: Settings) -> None:
         self._foundry = foundry
         self._settings = settings
-        self._agent_ids: dict[str, str] = {}
+        self._agents: dict[str, Any] = {}
 
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
 
     async def initialize(self) -> None:
-        """Create all agents.  In LOCAL_MODE, assign mock IDs."""
+        """Build the specialist agents and the orchestrator. No-op in LOCAL_MODE."""
         if self._settings.LOCAL_MODE:
-            for name in self._AGENT_NAMES:
-                self._agent_ids[name] = f"mock-{name}-id"
-            logger.warning("LOCAL MODE ACTIVE — authentication disabled; using mock agent IDs")
+            logger.warning("LOCAL MODE ACTIVE — no agents built; chat serves fixtures")
             return
 
         from ..tools.graph_tools import (
@@ -103,7 +98,7 @@ class AgentRegistry:
             safe_query_signin_logs,
         )
         from ..tools.sentinel_tools import (
-            get_incident_detail,
+            get_incident_detail,  # noqa: F401 - reserved for future routes
             get_threat_intel_indicators,
             list_open_incidents,
         )
@@ -125,183 +120,311 @@ class AgentRegistry:
             query_threat_intel_indicators_table,
         )
 
-        triage_tools = [
-            get_signin_logs_for_range,
-            safe_query_signin_logs,
-            query_security_alerts,
-            query_mfa_events,
-            get_privilege_audit_logs,
-            query_genai_content,
-            query_azure_diagnostics,
-            query_apim_logs,
-        ]
-        threat_intel_tools = [
-            get_risky_users_summary,
-            get_threat_intel_indicators,
-            list_open_incidents,
-            query_threat_intel_indicators_table,
-        ]
-        ai_runtime_tools = [
-            detect_prompt_injection,
-            detect_content_safety_burst,
-            detect_rate_limit_cost_abuse,
-            detect_coordinated_prompt_attack,
-            detect_malicious_ai_model,
-            query_genai_content,
-            query_azure_diagnostics,
-            query_apim_logs,
-        ]
-        correlation_tools = [
-            correlate_anomalous_source_ip,
-            correlate_compromised_account,
-            correlate_app_telemetry_defender,
-            correlate_threat_intel_ip,
-            safe_query_signin_logs,
-            query_security_alerts,
-        ]
-        remediation_tools: list = []  # read-only advisor — no tools needed
-        quality_tools: list = []
+        client = self._foundry.chat_client
 
-        triage_id = await self._create_agent("triage", triage_tools)
-        threat_id = await self._create_agent("threat_intel", threat_intel_tools)
-        correlation_id = await self._create_agent("correlation", correlation_tools)
-        ai_runtime_id = await self._create_agent("ai_runtime", ai_runtime_tools)
-        remediation_id = await self._create_agent("remediation", remediation_tools)
-        quality_id = await self._create_agent("quality", quality_tools)
-
-        routing_tools = self._build_routing_tools(
-            triage_id,
-            threat_id,
-            correlation_id,
-            ai_runtime_id,
-            remediation_id,
-            quality_id,
+        # Handoff orchestration requires per-service-call history persistence on
+        # every participant, so all specialists set the flag; it is harmless for
+        # the other run paths (as_tool delegation, Sequential, Concurrent).
+        triage = client.as_agent(
+            name="TriageAgent",
+            instructions=load_prompt("triage"),
+            require_per_service_call_history_persistence=True,
+            tools=[
+                get_signin_logs_for_range,
+                safe_query_signin_logs,
+                query_security_alerts,
+                query_mfa_events,
+                get_privilege_audit_logs,
+                query_genai_content,
+                query_azure_diagnostics,
+                query_apim_logs,
+            ],
         )
-        await self._create_agent("orchestrator", routing_tools)
+        threat_intel = client.as_agent(
+            name="ThreatIntelAgent",
+            instructions=load_prompt("threat_intel"),
+            require_per_service_call_history_persistence=True,
+            tools=self._threat_intel_tools(
+                get_risky_users_summary,
+                get_threat_intel_indicators,
+                list_open_incidents,
+                query_threat_intel_indicators_table,
+            ),
+        )
+        correlation = client.as_agent(
+            name="CorrelationAgent",
+            instructions=load_prompt("correlation"),
+            require_per_service_call_history_persistence=True,
+            tools=[
+                correlate_anomalous_source_ip,
+                correlate_compromised_account,
+                correlate_app_telemetry_defender,
+                correlate_threat_intel_ip,
+                safe_query_signin_logs,
+                query_security_alerts,
+            ],
+        )
+        ai_runtime = client.as_agent(
+            name="AIRuntimeAgent",
+            instructions=load_prompt("ai_runtime"),
+            require_per_service_call_history_persistence=True,
+            tools=[
+                detect_prompt_injection,
+                detect_content_safety_burst,
+                detect_rate_limit_cost_abuse,
+                detect_coordinated_prompt_attack,
+                detect_malicious_ai_model,
+                query_genai_content,
+                query_azure_diagnostics,
+                query_apim_logs,
+            ],
+        )
+        remediation = client.as_agent(
+            name="RemediationAgent",
+            instructions=load_prompt("remediation"),
+            require_per_service_call_history_persistence=True,
+            tools=self._remediation_tools(),
+        )
+        quality = client.as_agent(
+            name="QualityAgent",
+            instructions=load_prompt("quality"),
+            require_per_service_call_history_persistence=True,
+            tools=[],
+        )
+        # Neutral facilitator used as the manager for GroupChat and Magentic.
+        manager = client.as_agent(
+            name="ManagerAgent",
+            instructions=(
+                "You are the SecOps investigation manager. Coordinate the specialists: "
+                "pick who should act next, keep the investigation on-task, and decide when "
+                "enough evidence has been gathered to conclude. Be concise and decisive."
+            ),
+            tools=[],
+        )
+
+        orchestrator_tools = self._build_orchestrator_tools(
+            triage, threat_intel, correlation, ai_runtime, remediation, quality, manager
+        )
+        from .middleware import AuditLoggingMiddleware, SecurityGuardMiddleware
+
+        orchestrator = client.as_agent(
+            name="OrchestratorAgent",
+            instructions=load_prompt("orchestrator"),
+            tools=orchestrator_tools,
+            middleware=[AuditLoggingMiddleware(), SecurityGuardMiddleware()],
+        )
+
+        self._agents = {
+            "triage": triage,
+            "threat_intel": threat_intel,
+            "correlation": correlation,
+            "ai_runtime": ai_runtime,
+            "remediation": remediation,
+            "quality": quality,
+            "manager": manager,
+            "orchestrator": orchestrator,
+        }
+        logger.info("Built %d agents", len(self._agents))
 
     async def cleanup(self) -> None:
-        """Delete all registered agents from Foundry."""
-        if self._settings.LOCAL_MODE:
-            return
-        for name, agent_id in self._agent_ids.items():
-            try:
-                await asyncio.to_thread(self._foundry.agents.delete_agent, agent_id)
-                logger.info("Deleted agent %s (%s)", name, agent_id)
-            except Exception as exc:
-                logger.warning("Failed to delete agent %s: %s", name, exc)
+        """Release agent references. Agents are client-side, so nothing is deleted server-side."""
+        self._agents.clear()
 
     # ------------------------------------------------------------------
     # Public accessor
     # ------------------------------------------------------------------
 
-    def get_id(self, name: str) -> str:
-        """Return the Foundry agent ID for *name* (e.g. ``"orchestrator"``)."""
-        return self._agent_ids[name]
+    def get_agent(self, name: str) -> Any:
+        """Return the built agent for *name* (e.g. ``"orchestrator"``)."""
+        return self._agents[name]
+
+    # ------------------------------------------------------------------
+    # Feature-flagged tool wiring
+    # ------------------------------------------------------------------
+
+    def _threat_intel_tools(self, *base_tools: Any) -> list:
+        """ThreatIntel tools, optionally adding a remote threat-intel MCP server."""
+        tools = list(base_tools)
+        s = self._settings
+        if s.ENABLE_MCP_THREAT_INTEL and s.MCP_THREAT_INTEL_URL:
+            from .mcp import build_threat_intel_mcp_tool
+
+            tools.append(build_threat_intel_mcp_tool(s.MCP_THREAT_INTEL_URL))
+            logger.info("MCP threat-intel tool enabled")
+        return tools
+
+    def _remediation_tools(self) -> list:
+        """Read-only by default; approval-gated write tools when enabled."""
+        if self._settings.ENABLE_APPROVAL_REMEDIATION:
+            from ..tools.remediation_tools import APPROVAL_GATED_TOOLS
+
+            logger.info("Approval-gated remediation tools enabled")
+            return list(APPROVAL_GATED_TOOLS)
+        return []
+
+    def _remote_soc_tools(self) -> list:
+        """An optional remote partner-SOC agent exposed over A2A as a delegation tool."""
+        s = self._settings
+        if s.ENABLE_REMOTE_SOC_A2A and s.REMOTE_SOC_A2A_URL:
+            from .a2a import remote_soc_as_tool
+
+            logger.info("Remote SOC A2A tool enabled")
+            return [remote_soc_as_tool(s.REMOTE_SOC_A2A_URL)]
+        return []
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
-    async def _create_agent(self, name: str, tools: list) -> str:
-        """Create a single Foundry agent and store its ID."""
-        from azure.ai.agents.models import FunctionTool  # type: ignore[import-untyped]
-
-        display_name = name.replace("_", "-").title() + "Agent"
-
-        agent = await asyncio.to_thread(
-            self._foundry.agents.create_agent,
-            model=self._foundry.model,
-            name=display_name,
-            instructions=load_prompt(name),
-            tools=[FunctionTool(functions=tools)] if tools else [],
-        )
-        self._agent_ids[name] = agent.id
-        logger.info("Created agent %s with id=%s", display_name, agent.id)
-        return agent.id
-
-    def _build_routing_tools(
+    def _build_orchestrator_tools(
         self,
-        triage_id: str,
-        threat_id: str,
-        correlation_id: str,
-        ai_runtime_id: str,
-        remediation_id: str,
-        quality_id: str,
+        triage: Any,
+        threat_intel: Any,
+        correlation: Any,
+        ai_runtime: Any,
+        remediation: Any,
+        quality: Any,
+        manager: Any,
     ) -> list:
-        """Return a list of async callables the Orchestrator uses to delegate tasks."""
-        foundry = self._foundry
+        """Return the orchestrator's toolset: specialist delegations + orchestrations."""
+        from agent_framework.orchestrations import (
+            ConcurrentBuilder,
+            GroupChatBuilder,
+            HandoffBuilder,
+            MagenticBuilder,
+            SequentialBuilder,
+        )
 
-        async def call_triage_agent(task: str) -> str:
-            """Delegate sign-in log analysis and alert triage to the TriageAgent.
-
-            task: the investigation request as a plain-English string.
-            """
-            return await _run_sub_agent(foundry, triage_id, task)
-
-        async def call_threat_intel_agent(task: str) -> str:
-            """Enrich security findings with threat intelligence using the ThreatIntelAgent.
-
-            task: findings to enrich (typically the TriageAgent output).
-            """
-            return await _run_sub_agent(foundry, threat_id, task)
-
-        async def call_correlation_agent(task: str) -> str:
-            """Run cross-signal correlation (identity + AI runtime + Defender + TI) via the CorrelationAgent.
-
-            task: the correlation/threat-hunting request as a plain-English string.
-            """
-            return await _run_sub_agent(foundry, correlation_id, task)
-
-        async def call_ai_runtime_agent(task: str) -> str:
-            """Detect AI-runtime threats (prompt injection, jailbreak, cost abuse, malicious models) via the AIRuntimeAgent.
-
-            task: the AI-runtime threat-detection request as a plain-English string.
-            """
-            return await _run_sub_agent(foundry, ai_runtime_id, task)
-
-        async def call_remediation_agent(task: str) -> str:
-            """Get read-only remediation recommendations from the RemediationAgent.
-
-            task: confirmed findings that need remediation guidance.
-            """
-            return await _run_sub_agent(foundry, remediation_id, task)
-
-        async def call_quality_agent(task: str) -> str:
-            """Have the QualityAgent review and polish the combined security report.
-
-            task: the draft report combining findings from all agents.
-            """
-            return await _run_sub_agent(foundry, quality_id, task)
+        specialists = [
+            triage.as_tool(
+                name="call_triage_agent",
+                arg_name="task",
+                description="Delegate sign-in log analysis and alert triage to the TriageAgent.",
+            ),
+            threat_intel.as_tool(
+                name="call_threat_intel_agent",
+                arg_name="task",
+                description="Enrich security findings with threat intelligence via the ThreatIntelAgent.",
+            ),
+            correlation.as_tool(
+                name="call_correlation_agent",
+                arg_name="task",
+                description="Run cross-signal correlation (identity + AI runtime + Defender + TI) via the CorrelationAgent.",
+            ),
+            ai_runtime.as_tool(
+                name="call_ai_runtime_agent",
+                arg_name="task",
+                description="Detect AI-runtime threats (prompt injection, jailbreak, cost abuse, malicious models) via the AIRuntimeAgent.",
+            ),
+            remediation.as_tool(
+                name="call_remediation_agent",
+                arg_name="task",
+                description="Get read-only remediation recommendations from the RemediationAgent.",
+            ),
+            quality.as_tool(
+                name="call_quality_agent",
+                arg_name="task",
+                description="Have the QualityAgent review and polish the combined security report.",
+            ),
+        ]
 
         async def run_parallel_investigation(task: str) -> str:
             """Fan out to Triage, AIRuntime, Correlation and ThreatIntel concurrently — use for "correlate all signals" / "run all detections" requests.
 
-            Runs the four independent specialist agents at the same time and
-            returns their briefs merged into one Markdown string (one section per
-            agent). Follow this with RemediationAgent and QualityAgent.
+            Runs the four specialists at the same time via an Agent Framework
+            Concurrent orchestration and returns their briefs merged into one
+            Markdown string (one section per agent). Follow this with
+            RemediationAgent and QualityAgent.
 
             task: the investigation request as a plain-English string.
             """
-            fan_out = {
-                "TriageAgent": triage_id,
-                "AIRuntimeAgent": ai_runtime_id,
-                "CorrelationAgent": correlation_id,
-                "ThreatIntelAgent": threat_id,
-            }
-            briefs = await asyncio.gather(
-                *[_run_sub_agent(foundry, agent_id, task) for agent_id in fan_out.values()]
+            labels = ["TriageAgent", "AIRuntimeAgent", "CorrelationAgent", "ThreatIntelAgent"]
+            workflow = ConcurrentBuilder(
+                participants=[triage, ai_runtime, correlation, threat_intel]
+            ).build()
+            result = await workflow.run(task)
+            return _merge_outputs(labels, result.get_outputs())
+
+        async def run_investigation_pipeline(task: str) -> str:
+            """Run the ordered Triage → ThreatIntel → Quality pipeline as a single Sequential orchestration.
+
+            Use for "investigate and report" requests where each stage builds on
+            the previous one's shared conversation. Returns the final report text.
+
+            task: the investigation request as a plain-English string.
+            """
+            workflow = SequentialBuilder(
+                participants=[triage, threat_intel, quality]
+            ).build()
+            result = await workflow.run(task)
+            outputs = result.get_outputs()
+            return _merge_outputs(["Report"], outputs[-1:]) if outputs else ""
+
+        async def run_alert_handoff(task: str) -> str:
+            """Route a single alert to the right specialist via a Handoff orchestration.
+
+            Triage acts as the router and hands off to exactly one of AIRuntime,
+            Correlation, or ThreatIntel based on the alert; control returns after
+            the specialist responds. Use for "route this alert" / "who should own
+            this alert" requests.
+
+            task: the alert description as a plain-English string.
+            """
+            workflow = (
+                HandoffBuilder(participants=[triage, ai_runtime, correlation, threat_intel])
+                .with_start_agent(triage)
+                .add_handoff(triage, [ai_runtime, correlation, threat_intel])
+                .build()
             )
-            return "\n\n".join(
-                f"## {label}\n\n{brief}"
-                for label, brief in zip(fan_out.keys(), briefs)
+            result = await workflow.run(task)
+            outputs = result.get_outputs()
+            return _merge_outputs(["Handoff Result"], outputs[-1:]) if outputs else ""
+
+        async def run_severity_debate(task: str) -> str:
+            """Convene a moderated GroupChat severity debate among specialists.
+
+            Triage, Correlation, and Quality deliberate under a manager that picks
+            the next speaker each round. Use for contested severity / "get a second
+            opinion" / "debate the risk" requests.
+
+            task: the finding or incident to debate as a plain-English string.
+            """
+            workflow = (
+                GroupChatBuilder(
+                    participants=[triage, correlation, quality],
+                    orchestrator_agent=manager,
+                )
+                .with_max_rounds(4)
+                .build()
             )
+            result = await workflow.run(task)
+            outputs = result.get_outputs()
+            return _merge_outputs(["Debate Outcome"], outputs[-1:]) if outputs else ""
+
+        async def run_threat_hunt(task: str) -> str:
+            """Run an open-ended Magentic threat hunt with a planning manager.
+
+            A Magentic manager plans and delegates across Triage, AIRuntime,
+            Correlation, and ThreatIntel until the hunt concludes. Use for broad,
+            unscoped "hunt for anything suspicious" / "proactive threat hunt"
+            requests where no fixed step list exists.
+
+            task: the hunt objective as a plain-English string.
+            """
+            workflow = MagenticBuilder(
+                participants=[triage, ai_runtime, correlation, threat_intel],
+                manager_agent=manager,
+            ).build()
+            result = await workflow.run(task)
+            outputs = result.get_outputs()
+            return _merge_outputs(["Hunt Report"], outputs[-1:]) if outputs else ""
 
         return [
-            call_triage_agent,
-            call_threat_intel_agent,
-            call_correlation_agent,
-            call_ai_runtime_agent,
-            call_remediation_agent,
-            call_quality_agent,
+            *specialists,
             run_parallel_investigation,
+            run_investigation_pipeline,
+            run_alert_handoff,
+            run_severity_debate,
+            run_threat_hunt,
+            *self._remote_soc_tools(),
         ]

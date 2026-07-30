@@ -92,23 +92,18 @@ async def chat(
         return StreamingResponse(
             stream_agent_run(
                 None,
-                None,
-                None,
+                request.message,
                 local_mode=True,
-                user_message=request.message,
                 bundle=bundle,
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    thread = await _thread_create(foundry, request.message)
-
     return StreamingResponse(
         stream_agent_run(
-            foundry.agents,
-            thread["thread_id"],
-            registry.get_id("orchestrator"),
+            registry.get_agent("orchestrator"),
+            request.message,
             bundle=bundle,
         ),
         media_type="text/event-stream",
@@ -148,24 +143,3 @@ async def _resolve_project(
 async def health() -> dict:
     """Liveness probe — returns 200 if the process is alive."""
     return {"status": "ok"}
-
-
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
-
-async def _thread_create(foundry: FoundryClient, message: str) -> dict:
-    """Create a Foundry thread, post the user message, and return thread metadata."""
-    import asyncio
-
-    def _sync() -> dict:
-        from azure.ai.agents.models import MessageRole  # type: ignore[import-untyped]
-
-        thread = foundry.agents.threads.create()
-        foundry.agents.messages.create(
-            thread_id=thread.id, role=MessageRole.USER, content=message
-        )
-        return {"thread_id": thread.id}
-
-    return await asyncio.to_thread(_sync)

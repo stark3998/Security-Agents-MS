@@ -147,6 +147,11 @@ export function useSSE() {
             addTraceStep("tool_result", `✓ ${tool}`, "done");
             break;
           }
+          case "approval_required": {
+            const tool = payload.tool as string;
+            addTraceStep("approval_required", `Approval required: ${tool}`, "done");
+            break;
+          }
           case "agent_message": {
             const chunk = payload.text as string;
             assistantContent += chunk;

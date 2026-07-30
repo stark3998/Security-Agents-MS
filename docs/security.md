@@ -303,11 +303,27 @@ Agent tool calls (which APIs were queried, what data was returned, which user tr
 
 **Data residency**
 
-The Azure AI Foundry agent threads contain the investigation data (sign-in logs, user identities, alert descriptions) as message content. Foundry thread data is stored in the Azure AI hub's associated storage account. For tenants with data residency requirements, verify that the Foundry hub is deployed in the correct Azure region and that the storage account has geo-redundancy disabled if cross-region replication is not permitted.
+Investigation data (sign-in logs, user identities, alert descriptions) flows
+through the `FoundryChatClient` to the model as message content. Agents are
+created client-side (no server-managed Foundry threads / thread storage), so the
+relevant residency surface is the Foundry project's model deployment region. For
+tenants with data residency requirements, verify the Foundry project and its
+model deployment are in the permitted Azure region. If durable history or
+checkpointing is later enabled (e.g. `CosmosHistoryProvider` /
+`CosmosCheckpointStorage`), ensure that store is regioned and replicated per
+policy.
 
 **Prompt injection via sign-in data**
 
-Sign-in log data retrieved from Graph and Log Analytics is passed as text to the Foundry agents. A malicious user could attempt to inject instructions into a sign-in log field (e.g., a crafted `userPrincipalName` or `ipAddress`). The current implementation does not sanitise tool output before passing it to the LLM. A future mitigation would wrap tool outputs in a delimited format that the LLM treats as data, not instructions.
+Sign-in log data retrieved from Graph and Log Analytics is passed as text to the
+agents. A malicious user could attempt to inject instructions into a sign-in log
+field (e.g. a crafted `userPrincipalName` or `ipAddress`). The Orchestrator runs
+a `SecurityGuardMiddleware` that short-circuits runs whose inbound messages match
+prompt-injection patterns (see
+[agent-framework/05-middleware-and-approval.md](agent-framework/05-middleware-and-approval.md)),
+but tool **output** is not yet sanitised before reaching the model. A future
+mitigation would wrap tool outputs in a delimited format the model treats as
+data, not instructions.
 
 **Token revocation awareness**
 
@@ -319,8 +335,8 @@ The JWKS cache TTL is 24 hours, but the JWT `exp` claim is validated by `PyJWT` 
 
 | Priority | Item | Notes |
 |---|---|---|
-| High | Human approval workflow for remediation execution | Requires ExecutionAgent + approval UI |
-| High | Audit log of all agent tool calls to Log Analytics | Structured events: user, investigation ID, tool, timestamp |
+| High | Human approval workflow for remediation execution | Approval-gated tools (`@tool(approval_mode="always_require")`) exist behind `ENABLE_APPROVAL_REMEDIATION`; needs an execution path + approval UI |
+| High | Audit log of all agent tool calls to Log Analytics | `AuditLoggingMiddleware` logs run start/end; extend to structured events (user, investigation ID, tool, timestamp) shipped to Log Analytics |
 | Medium | Structured tool output format (prompt injection mitigation) | Wrap all tool outputs in `<data>...</data>` delimiters |
 | Medium | Continuous Access Evaluation (CAE) token support | Requires claims challenge handling in the frontend |
 | Medium | Key Vault integration for local dev secrets | Replace `.env` file with Key Vault + `DefaultAzureCredential` even locally |

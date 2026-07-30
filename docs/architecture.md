@@ -1,6 +1,11 @@
 # Architecture
 
-This document describes the internals: how a user message travels from the browser to seven Foundry agents and back as a live SSE stream, how threads and agents are created and destroyed, how JWT validation works, how the multi-signal correlation flow runs, and the design choices that make async and sync code cooperate.
+This document describes the internals: how a user message travels from the browser through the **Microsoft Agent Framework** fleet and back as a live SSE stream, how agents are created client-side from a `FoundryChatClient`, how JWT validation works, how the multi-signal correlation flow runs, and how async streaming works end to end.
+
+> The fleet runs on the Microsoft Agent Framework (`agent-framework-*`). For a
+> capability-by-capability reference (agents, tools, orchestrations, workflows,
+> MCP, A2A, middleware, memory, HITL/checkpointing, observability, evaluation,
+> DevUI, hosting) see [agent-framework/README.md](agent-framework/README.md).
 
 ---
 
@@ -22,51 +27,40 @@ A user types "pull alerts for the last 24 hours" and presses Enter.
              -> kid lookup -> RSA public key
              -> jwt.decode() with RS256, try v1 then v2 issuer
              -> returns UserContext(upn, oid, tid)
-   -> _thread_create(foundry, message)
-        [asyncio.to_thread] foundry.agents.threads.create()
-        [asyncio.to_thread] foundry.agents.messages.create(role=USER, content=message)
-        returns { thread_id }
+   -> resolve project + per-project client bundle (factory.get_bundle)
    -> StreamingResponse(
-        stream_agent_run(foundry.agents, thread_id, orchestrator_id),
+        stream_agent_run(registry.get_agent("orchestrator"), message, bundle=bundle),
         media_type="text/event-stream"
       )
 
-3. stream_agent_run() in sse_router.py
-   queue = asyncio.Queue()
-   asyncio.create_task(asyncio.to_thread(_sync_stream))
-     [thread pool]
-       with agents_client.runs.stream(thread_id, agent_id) as stream:
-         for event_type, event_data, _ in stream:
-           app_event = translate(event_type, event_data)  # event_bridge.py
-           if app_event:
-             loop.call_soon_threadsafe(queue.put_nowait, app_event)
-       queue.put_nowait(None)  # sentinel: stream ended
-   [async generator]
-     while True:
-       event = await queue.get()
-       if event is None: break
+3. stream_agent_run() in sse_router.py  (async-native)
+   token = set_bundle(bundle)              # request-scoped data routing (ContextVar)
+   pending = {}; full_text = []
+   async for update in orchestrator_agent.run(message, stream=True):
+     for event in translate_update(update, pending):   # event_bridge.py
+       if event.type == "agent_message": full_text.append(event.payload["text"])
        yield f"event: {event.type}\ndata: {json.dumps(event.payload)}\n\n"
-     yield "event: done\ndata: {}\n\n"
+   yield f"event: done\ndata: {json.dumps({'response': ''.join(full_text)})}\n\n"
 
-4. OrchestratorAgent runs inside Foundry
-   -> calls call_triage_agent(task)
-        [asyncio.to_thread] _sync_run():
-          thread = foundry.agents.threads.create()
-          foundry.agents.messages.create(role=USER, content=task)
-          foundry.agents.runs.create_and_process(thread_id, triage_agent_id)
-          messages = foundry.agents.messages.list(thread_id)
-          returns last AGENT message text
-   -> calls call_threat_intel_agent(triage_output)
-   -> calls call_remediation_agent(confirmed_findings)
+4. OrchestratorAgent runs inside the Agent Framework
+   -> delegates to specialists exposed via as_tool()
+        call_triage_agent(task) / call_threat_intel_agent(task) / call_correlation_agent(task) / ...
+   -> or fans out via an orchestration tool
+        run_parallel_investigation  = ConcurrentBuilder (Triage+AIRuntime+Correlation+ThreatIntel)
+        run_investigation_pipeline  = SequentialBuilder (Triage -> ThreatIntel -> Quality)
+        run_alert_handoff           = HandoffBuilder
+        run_severity_debate         = GroupChatBuilder
+        run_threat_hunt             = MagenticBuilder
    -> calls call_quality_agent(draft_report)
    -> synthesises final Markdown report
 
-5. Events flow back through queue as:
-   agent_transfer  -> { from: "OrchestratorAgent", to: "TriageAgent" }
-   tool_call       -> { tool: "query_security_alerts", args: {...} }
-   tool_result     -> { tool: "query_security_alerts", result_summary: "..." }
-   agent_message   -> { text: "<streaming text chunk>" }
-   done            -> { response: "<full final Markdown>" }
+5. Events flow back to the client as:
+   agent_transfer    -> { from: "OrchestratorAgent", to: "TriageAgent" }
+   tool_call         -> { tool: "query_security_alerts", args: {...} }
+   tool_result       -> { tool: "query_security_alerts", result_summary: "..." }
+   approval_required -> { tool: "isolate_device", args: {...} }   # approval-gated tools only
+   agent_message     -> { text: "<streaming text chunk>" }
+   done              -> { response: "<full final Markdown>" }
 
 6. Browser: useSSE.ts ReadableStream reader
    Reads Uint8Array chunks, decodes with TextDecoder
@@ -89,10 +83,10 @@ Browser          FastAPI          OrchestratorAgent    TriageAgent      ThreatIn
   |                  |                   |                  |                  |
   |--POST /api/chat->|                   |                  |                  |
   |                  |--validate JWT     |                  |                  |
-  |                  |--create thread    |                  |                  |
+  |                  |--resolve project + bundle            |                  |
   |                  |--StreamingResponse|                  |                  |
   |<--SSE stream-----|                   |                  |                  |
-  |                  |--runs.stream()    |                  |                  |
+  |                  |--orchestrator.run(stream=True)       |                  |
   |                  |                  |--call_triage_agent(task)             |
   |<-agent_transfer--|                   |                  |                  |
   |                  |                  |                  |--get_signin_logs  |
@@ -115,60 +109,61 @@ Browser          FastAPI          OrchestratorAgent    TriageAgent      ThreatIn
 
 ---
 
-## SSE Bridge: Synchronous SDK to Async Generator
+## SSE Streaming: Async-Native
 
-The `azure-ai-agents` SDK's `runs.stream()` is a synchronous context manager that yields `(event_type, event_data, raw)` tuples. FastAPI's `StreamingResponse` expects an async generator. These two models cannot be directly composed.
-
-The bridge in `src/streaming/sse_router.py` solves this with an `asyncio.Queue`:
+The Agent Framework is async-native: `agent.run(message, stream=True)` returns an
+async iterable of `AgentResponseUpdate` objects. `src/streaming/sse_router.py`
+iterates it directly and translates each update to SSE — no thread bridge or
+queue is needed (unlike the previous `azure-ai-agents` SDK, whose synchronous
+`runs.stream()` had to be marshalled across a thread pool).
 
 ```python
-loop = asyncio.get_event_loop()
-queue: asyncio.Queue[AppSSEEvent | None] = asyncio.Queue()
-
-def _sync_stream() -> None:
-    try:
-        with agents_client.runs.stream(thread_id=thread_id, agent_id=orchestrator_id) as stream:
-            for event_type, event_data, _ in stream:
-                app_event = translate(event_type, event_data)
-                if app_event:
-                    loop.call_soon_threadsafe(queue.put_nowait, app_event)
-    except Exception as exc:
-        logger.error("Stream error: %s", exc, exc_info=True)
-    finally:
-        loop.call_soon_threadsafe(queue.put_nowait, None)  # termination sentinel
-
-asyncio.create_task(asyncio.to_thread(_sync_stream))
-
-while True:
-    event = await queue.get()
-    if event is None:
-        break
-    yield f"event: {event.type}\ndata: {json.dumps(event.payload)}\n\n"
+token = set_bundle(bundle)            # request-scoped data routing (set first)
+try:
+    pending: dict[str, str] = {}      # call_id -> tool name (for result labelling)
+    full_text: list[str] = []
+    async for update in orchestrator_agent.run(user_message, stream=True):
+        for event in translate_update(update, pending):
+            if event.type == "agent_message":
+                full_text.append(event.payload["text"])
+            yield f"event: {event.type}\ndata: {json.dumps(event.payload)}\n\n"
+    yield f"event: done\ndata: {json.dumps({'response': ''.join(full_text)})}\n\n"
+finally:
+    reset_bundle(token)
 ```
 
 Key points:
-- `asyncio.to_thread` runs `_sync_stream` in the default thread pool executor, not on the event loop thread.
-- `loop.call_soon_threadsafe` is the only safe way to schedule work on the event loop from a different thread. A direct `queue.put_nowait()` from the thread would be a data race.
-- The `None` sentinel signals end-of-stream so the async generator terminates cleanly even if the SDK stream ends without error.
-- The `asyncio.Queue` is unbounded; the producer (thread) can run ahead of the consumer (HTTP client) without blocking.
-
-The same pattern applies to `SentinelClient._get_token()`: `DefaultAzureCredential.get_token()` is synchronous, so it is also wrapped with `asyncio.to_thread`.
+- The run is fully async — no `asyncio.Queue`, no `call_soon_threadsafe`, no
+  termination sentinel. The `async for` ends when the run completes.
+- The per-project client bundle is set on a `ContextVar` **before** the run
+  starts (so any tool tasks the run spawns inherit it) and reset in `finally`.
+- The `done` event carries the concatenation of the streamed `agent_message`
+  chunks, so a client that accumulates deltas ends up with the same text.
+- `SentinelClient._get_token()` still wraps the synchronous
+  `DefaultAzureCredential.get_token()` with `asyncio.to_thread`.
 
 ---
 
-## Event Bridge: SDK Events to App Events
+## Event Bridge: Framework Content to App Events
 
-`src/streaming/event_bridge.py` maps `AgentStreamEvent` values to five application-level events:
+`src/streaming/event_bridge.py` translates the `Content` items inside each
+`AgentResponseUpdate` into application-level SSE events. `Content` is a single
+unified type discriminated by `.type`:
 
-| SDK Event | App SSE Event | Trigger |
+| Content `.type` | App SSE Event | Rule |
 |---|---|---|
-| `THREAD_RUN_STEP_CREATED` (routing tool call) | `agent_transfer` | Tool name contains "agent" (e.g. `call_triage_agent`) |
-| `THREAD_RUN_STEP_CREATED` (data tool call) | `tool_call` | Tool name does not contain "agent" |
-| `THREAD_RUN_STEP_COMPLETED` | `tool_result` | Step completed with tool output |
-| `THREAD_MESSAGE_DELTA` | `agent_message` | Partial text delta from streaming message |
-| `THREAD_MESSAGE_COMPLETED` | `done` | Final complete message text |
+| `function_call` (name contains "agent") | `agent_transfer` | routing tools are named `call_*_agent` |
+| `function_call` (approval-gated tool) | `approval_required` | name in `disable_user_account`/`isolate_device`/`revoke_sessions` |
+| `function_call` (other) | `tool_call` | any other tool |
+| `function_result` | `tool_result` | labelled via `pending[call_id]` (delegation results are suppressed) |
+| `text` | `agent_message` | streamed report text |
+| (stream end) | `done` | accumulated report text |
 
-The bridge classifies routing vs. data tool calls by checking whether the function name contains the substring `"agent"`. This works because routing tools are named `call_triage_agent`, `call_ai_runtime_agent`, `call_correlation_agent`, `call_threat_intel_agent`, etc., while data tools are named `safe_query_signin_logs`, `detect_prompt_injection`, `correlate_threat_intel_ip`, etc. The new v2 detection tools (`detect_*`, `correlate_*`) do not contain `"agent"`, so they correctly surface as `tool_call` / `tool_result` events, not transfers.
+A `function_result` carries only a `call_id`, so `translate_update` keeps a
+`pending` map of `call_id -> tool name` populated from the matching
+`function_call`, and uses it to label the result. Results of sub-agent
+delegations (tool name contains "agent") are suppressed because the sub-agent's
+own text already streamed as `agent_message`.
 
 ---
 
@@ -221,55 +216,62 @@ When `available` is `False`, the rule tool skips that arm, sets `CorrelationFind
 
 ## Agent Creation Lifecycle
 
-Agents are created at FastAPI startup and deleted at shutdown. They are not re-created per request.
+Agents are built **client-side** from a single `FoundryChatClient` at FastAPI
+startup via `client.as_agent(...)`. There are no server-managed agent resources
+to provision or delete (unlike the previous `azure-ai-agents` model).
 
 ```
 Process start
   -> src/main.py module-level code runs
-     foundry_client = FoundryClient(settings)
+     foundry_client = FoundryClient(settings)   # wraps FoundryChatClient (None in LOCAL_MODE)
      agent_registry = AgentRegistry(foundry_client, settings)
 
   -> lifespan() async context manager
-     init_graph_tools(graph_client)
-     init_log_analytics_tools(log_analytics_client)
-     init_sentinel_tools(sentinel_client)
-     init_ai_runtime_tools(log_analytics_client, defender_client, preview_enabled)
-     init_correlation_tools(log_analytics_client, defender_client, preview_enabled)
+     (optional) configure_observability()        # when ENABLE_OBSERVABILITY
+     init_graph_tools(...) / init_log_analytics_tools(...) / init_sentinel_tools(...)
+     init_ai_runtime_tools(...) / init_correlation_tools(...)
      await agent_registry.initialize()
 
-       -> _create_agent("triage", triage_tools)
-            asyncio.to_thread(foundry.agents.create_agent,
-              model="gpt-4o",
-              name="Triage-Agent",
-              instructions=load_prompt("triage"),   # reads src/prompts/triage.md
-              tools=[FunctionTool(functions=triage_tools)]
-            )
-            _agent_ids["triage"] = agent.id
+       client = foundry_client.chat_client
+       triage       = client.as_agent(name="TriageAgent", instructions=load_prompt("triage"),
+                                       tools=[...], require_per_service_call_history_persistence=True)
+       threat_intel = client.as_agent(name="ThreatIntelAgent", ...)   # + optional MCP threat-intel tool
+       correlation  = client.as_agent(name="CorrelationAgent", ...)
+       ai_runtime   = client.as_agent(name="AIRuntimeAgent", ...)
+       remediation  = client.as_agent(name="RemediationAgent", tools=[])  # or approval-gated (flag)
+       quality      = client.as_agent(name="QualityAgent", tools=[])
+       manager      = client.as_agent(name="ManagerAgent", ...)          # GroupChat/Magentic manager
 
-       -> _create_agent("threat_intel", threat_intel_tools)
-       -> _create_agent("correlation", correlation_tools)
-       -> _create_agent("ai_runtime", ai_runtime_tools)
-       -> _create_agent("remediation", [])
-       -> _create_agent("quality", [])
+       orchestrator_tools = _build_orchestrator_tools(triage, threat_intel, correlation,
+                                                      ai_runtime, remediation, quality, manager)
+         # 6 specialists via .as_tool(name="call_*_agent") + 5 orchestration closures
+         # + optional remote-SOC A2A delegation tool (flag)
+       orchestrator = client.as_agent(name="OrchestratorAgent", instructions=load_prompt("orchestrator"),
+                                      tools=orchestrator_tools,
+                                      middleware=[AuditLoggingMiddleware(), SecurityGuardMiddleware()])
 
-       -> _build_routing_tools(triage_id, threat_id, correlation_id,
-                               ai_runtime_id, remediation_id, quality_id)
-            # Returns 6 closures that capture the agent IDs
-            # The closures are the Orchestrator's registered tools
-
-       -> _create_agent("orchestrator", routing_tools)
-            # Orchestrator is created last so it has the IDs of the sub-agents
-
-     yield  # app is running; each request uses get_id("orchestrator")
+     yield  # app is running; each request uses registry.get_agent("orchestrator")
 
   -> lifespan exit
-     await agent_registry.cleanup()
-       for name, agent_id in _agent_ids.items():
-         asyncio.to_thread(foundry.agents.delete_agent, agent_id)
-     await log_analytics_client.close()
+     await agent_registry.cleanup()   # clears the in-process agent map; nothing to delete server-side
 ```
 
-The Orchestrator's routing tools are closures over `triage_id`, `threat_id`, `correlation_id`, `ai_runtime_id`, etc. These IDs are assigned at startup and remain stable for the process lifetime. Each sub-agent call creates a new, short-lived Foundry thread; threads are not deleted because v1 has no thread cleanup policy.
+In `LOCAL_MODE` no agents are built — the chat route serves a canned fixture
+stream instead (see `src/streaming/fixtures.py`).
+
+---
+
+## Conversation State
+
+Each `POST /api/chat` request runs the orchestrator once via
+`orchestrator_agent.run(message, stream=True)`; the run is stateless from the
+server's perspective. Specialist delegations (`as_tool`) and orchestrations run
+in-process within that single async run — there are no Foundry threads to create
+or clean up. If conversation history is needed in a future version, wrap the run
+in an `AgentSession` (or a Cosmos-backed history/context provider — see
+[agent-framework/06-memory-and-context.md](agent-framework/06-memory-and-context.md))
+and thread the session through subsequent requests via the optional
+`ChatRequest.thread_id` field.
 
 ---
 
@@ -352,15 +354,3 @@ if settings.LOCAL_MODE:
 In `LOCAL_MODE` the frontend (Vite dev server, port 5173) and backend (Uvicorn, port 8000) run on different ports, so the browser enforces CORS. The permissive policy is safe because `LOCAL_MODE` skips auth entirely — there are no real credentials to protect.
 
 In production, the frontend is served from the same Container App or behind Azure API Management, which handles CORS at the gateway level. Adding CORS middleware to FastAPI in production would be redundant and could create a broader attack surface than intended.
-
----
-
-## Thread Lifecycle
-
-Each `POST /api/chat` request creates a new Foundry thread:
-
-1. `_thread_create()` in `chat.py` calls `foundry.agents.threads.create()` and posts the user message to that thread.
-2. `stream_agent_run()` calls `agents_client.runs.stream(thread_id, orchestrator_id)`.
-3. Inside the Orchestrator's run, each sub-agent call (`call_triage_agent`, etc.) in `_run_sub_agent()` creates another new thread dedicated to that sub-agent.
-
-There is no thread reuse or persistence in v1. Each request is stateless from the Foundry thread perspective. If conversation history is needed in a future version, the `thread_id` from the first request would need to be stored client-side and sent back in subsequent requests via the `ChatRequest.thread_id` field (currently optional and unused server-side).

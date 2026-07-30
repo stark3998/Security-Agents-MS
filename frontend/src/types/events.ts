@@ -5,6 +5,7 @@ export type SSEEventType =
   | "tool_call"
   | "tool_result"
   | "agent_message"
+  | "approval_required"
   | "done";
 
 export interface AgentTransferPayload {
@@ -20,6 +21,11 @@ export interface ToolCallPayload {
 export interface ToolResultPayload {
   tool: string;
   result_summary: string;
+}
+
+export interface ApprovalRequiredPayload {
+  tool: string;
+  args: Record<string, unknown>;
 }
 
 export interface AgentMessagePayload {

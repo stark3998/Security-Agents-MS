@@ -83,8 +83,8 @@ FastAPI backend  (Python 3.12, async)
   |
   |  (* preview tables are projected/not-GA and degrade gracefully)
   |
-  +-- SSE bridge (asyncio.Queue + asyncio.to_thread)
-       Translates sync azure-ai-agents stream() to async SSE generator
+  +-- SSE streaming (async-native)
+       async for update in orchestrator_agent.run(msg, stream=True) -> translate Content -> SSE
 ```
 
 ```
@@ -108,9 +108,14 @@ Frontend layout (3-column)
 
 ## Agent Fleet
 
+> Built on the **Microsoft Agent Framework**. For a capability-by-capability
+> reference (agents, tools, orchestrations, workflows, MCP, A2A, middleware,
+> memory, HITL/checkpointing, observability, evaluation, DevUI, hosting) see
+> [docs/agent-framework/README.md](docs/agent-framework/README.md).
+
 | Agent             | Purpose                                                                 | Registered Tools                                                                                                                         | Output                                                                                  |
 | ----------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| OrchestratorAgent | Receives user requests; routes to specialists; synthesises final report | `call_triage_agent`, `call_ai_runtime_agent`, `call_correlation_agent`, `call_threat_intel_agent`, `call_remediation_agent`, `call_quality_agent` | Markdown: Executive Summary + Findings Table + Recommended Actions                      |
+| OrchestratorAgent | Receives user requests; routes to specialists; synthesises final report | `call_*_agent` (6 specialists via `as_tool`) + `run_parallel_investigation` (Concurrent), `run_investigation_pipeline` (Sequential), `run_alert_handoff` (Handoff), `run_severity_debate` (GroupChat), `run_threat_hunt` (Magentic) | Markdown: Executive Summary + Findings Table + Recommended Actions                      |
 | TriageAgent       | Fetches and classifies Entra ID security events and GenAI traffic       | `get_signin_logs_for_range`, `safe_query_signin_logs`, `query_security_alerts`, `query_mfa_events`, `get_privilege_audit_logs`, `query_genai_content`, `query_azure_diagnostics`, `query_apim_logs` | Markdown table: Alert ID\| Time \| Rule \| Impacted Entity \| Action Taken \| Verdict   |
 | AIRuntimeAgent    | Detects AI-runtime threats (prompt injection, content safety, cost abuse, coordinated prompts, malicious models) | `detect_prompt_injection`, `detect_content_safety_burst`, `detect_rate_limit_cost_abuse`, `detect_coordinated_prompt_attack`, `detect_malicious_ai_model`, `query_genai_content`, `query_azure_diagnostics`, `query_apim_logs` | Markdown findings table (AITD-001/002/003/005/006) with MITRE ATLAS \| OWASP LLM \| NIST AI RMF \| IR Playbook tags |
 | CorrelationAgent  | Fuses identity + AI runtime + Defender XDR + threat intel into cross-signal findings | `correlate_anomalous_source_ip`, `correlate_compromised_account`, `correlate_app_telemetry_defender`, `correlate_threat_intel_ip`, `safe_query_signin_logs`, `query_security_alerts` | Markdown findings table (AITD-004/007/008/009) with Signals Fused \| MITRE ATLAS \| OWASP LLM \| IR Playbook tags |
@@ -124,8 +129,8 @@ Frontend layout (3-column)
 
 | Layer                 | Technology                                                            |
 | --------------------- | --------------------------------------------------------------------- |
-| Agent framework       | `azure-ai-agents` >= 1.0.0b6 (GA SDK)                               |
-| Backend language      | Python 3.12                                                           |
+| Agent framework       | Microsoft Agent Framework (`agent-framework-core` / `-foundry` / `-orchestrations` / `-a2a` / `-azure-cosmos` / `-devui`) |
+| Backend language      | Python 3.12+                                                          |
 | Backend framework     | FastAPI >= 0.115, async throughout                                    |
 | Backend server        | Uvicorn with`--reload` in dev                                       |
 | Settings              | `pydantic-settings` — validated at import time                     |
@@ -178,17 +183,27 @@ degrades gracefully — see [docs/detections.md](docs/detections.md).
 
 ## Key Design Decisions
 
-**Why function tools instead of `ConnectedAgentTool`**
+**Why `as_tool` delegations and orchestration builders**
 
-The `ConnectedAgentTool` class from the `azure-ai-projects` classic SDK is deprecated and retires March 31, 2027. The current GA `azure-ai-agents` SDK does not include it. Sub-agent routing is implemented as four async Python closures (`call_triage_agent`, etc.), each of which calls `_run_sub_agent()` — creating a dedicated Foundry thread, posting a task message, running the sub-agent to completion via `create_and_process()`, and returning the final message text to the Orchestrator.
+Specialists are exposed to the Orchestrator via `agent.as_tool(name="call_*_agent")`,
+and multi-agent patterns use the Agent Framework orchestration builders
+(`ConcurrentBuilder`, `SequentialBuilder`, `HandoffBuilder`, `GroupChatBuilder`,
+`MagenticBuilder`) rather than hand-rolled fan-out. Agents are created client-side
+from a single `FoundryChatClient` via `as_agent(...)`, so there are no
+server-managed agent resources or threads to provision and delete. See
+[docs/agent-framework/README.md](docs/agent-framework/README.md).
 
 **Why `fetch` + `ReadableStream` instead of `EventSource`**
 
 The browser's native `EventSource` API cannot attach custom headers. Bearer tokens cannot be sent via `EventSource`. The frontend uses `fetch()` with `Authorization: Bearer <token>`, reads `response.body` as a `ReadableStream`, and manually parses the `"event: ...\ndata: ...\n\n"` wire format in `useSSE.ts`. This is the correct pattern for authenticated SSE in a web application.
 
-**Why `asyncio.Queue` for the SSE bridge**
+**Why async-native streaming**
 
-The `azure-ai-agents` SDK's `runs.stream()` is a synchronous context manager. FastAPI's `StreamingResponse` requires an async generator. The bridge runs the SDK stream in a thread pool via `asyncio.to_thread`, uses `loop.call_soon_threadsafe(queue.put_nowait, event)` to pass events safely from the thread to the async event loop, and yields them from the async generator. Sentinel's token acquisition uses the same pattern (`asyncio.to_thread`) because `DefaultAzureCredential.get_token()` is also synchronous.
+The Agent Framework is async-native: `agent.run(message, stream=True)` yields
+`AgentResponseUpdate` objects that the SSE route iterates directly and translates
+to events — no thread pool, `asyncio.Queue`, or `call_soon_threadsafe` bridge is
+needed. Sentinel's token acquisition still uses `asyncio.to_thread` because
+`DefaultAzureCredential.get_token()` is synchronous.
 
 ---
 
@@ -268,7 +283,7 @@ secops-fleet/
 │   │   ├── streaming/
 │   │   │   ├── sse_router.py  # stream_agent_run(), fixture stream
 │   │   │   ├── fixtures.py    # keyword-selectable LOCAL_MODE SSE scenarios
-│   │   │   └── event_bridge.py # AgentStreamEvent → AppSSEEvent translation
+│   │   │   └── event_bridge.py # framework Content → AppSSEEvent translation
 │   │   └── tools/
 │   │       ├── graph_tools.py         # Tool functions for Graph client
 │   │       ├── log_analytics_tools.py # Tool functions + KQL guard

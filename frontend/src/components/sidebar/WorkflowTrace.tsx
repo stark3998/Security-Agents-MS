@@ -9,6 +9,7 @@ import {
   BoltIcon,
   CheckIcon,
   ArrowRightIcon,
+  ShieldIcon,
 } from "../ui/icons";
 
 interface Props {
@@ -21,6 +22,7 @@ const stepIcon: Record<SSEEventType, ReactNode> = {
   tool_call: <BoltIcon width={13} height={13} />,
   tool_result: <CheckIcon width={13} height={13} />,
   agent_message: <ArrowRightIcon width={13} height={13} />,
+  approval_required: <ShieldIcon width={13} height={13} />,
   done: <CheckIcon width={13} height={13} />,
 };
 
@@ -30,6 +32,7 @@ const stepTone: Record<SSEEventType, string> = {
   tool_call: "text-primary-chip ring-primary/30 bg-primary/10",
   tool_result: "text-severity-low ring-severity-low/30 bg-severity-low/10",
   agent_message: "text-muted ring-border bg-surface-2",
+  approval_required: "text-severity-high ring-severity-high/30 bg-severity-high/10",
   done: "text-severity-low ring-severity-low/30 bg-severity-low/10",
 };
 

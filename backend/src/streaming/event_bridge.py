@@ -1,114 +1,115 @@
 # src/streaming/event_bridge.py
-"""Translates azure-ai-agents AgentStreamEvent values into application SSE events."""
+"""Translates Agent Framework streaming ``Content`` items into application SSE events."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Literal
 
-# Imported at module level (with a fallback) so the value can be patched in
-# tests; ``None`` when the SDK is absent (e.g. LOCAL_MODE), in which case
-# ``translate`` short-circuits — the LOCAL_MODE fixture stream never calls it.
-try:
-    from azure.ai.agents.models import AgentStreamEvent  # type: ignore[import-untyped]
-except ImportError:  # pragma: no cover - SDK not installed
-    AgentStreamEvent = None  # type: ignore[assignment]
-
 
 @dataclass
 class AppSSEEvent:
     """A normalised SSE event to be forwarded to the frontend."""
 
-    type: Literal["agent_transfer", "tool_call", "tool_result", "agent_message", "done"]
+    type: Literal[
+        "agent_transfer", "tool_call", "tool_result", "agent_message", "done", "approval_required"
+    ]
     payload: dict
 
 
-def translate(event_type: Any, event_data: Any) -> AppSSEEvent | None:
-    """Map a raw ``AgentStreamEvent`` + its data to an ``AppSSEEvent``.
+# Tools that pause for human approval (see tools/remediation_tools.py). A call to
+# one of these surfaces as an ``approval_required`` event instead of a tool_call.
+_APPROVAL_GATED_TOOLS = frozenset(
+    {"disable_user_account", "isolate_device", "revoke_sessions"}
+)
 
-    Returns ``None`` for events that have no meaningful frontend representation.
+
+def _agent_display_name(tool_name: str) -> str:
+    """Map a delegation tool name to a CamelCase agent name.
+
+    ``call_ai_runtime_agent`` -> ``AIRuntimeAgent``;
+    ``call_threat_intel_agent`` -> ``ThreatIntelAgent``.
     """
-    if AgentStreamEvent is None:
-        return None
+    parts = tool_name.replace("call_", "").replace("_agent", "")
+    return (
+        "".join(
+            "AI" if p.lower() == "ai" else p.capitalize()
+            for p in parts.split("_")
+        )
+        + "Agent"
+    )
 
-    # ------------------------------------------------------------------
-    # Run step created → tool call starting OR agent routing
-    # ------------------------------------------------------------------
-    if event_type == AgentStreamEvent.THREAD_RUN_STEP_CREATED:
-        step = event_data
-        step_details = getattr(step, "step_details", None)
-        tool_calls = getattr(step_details, "tool_calls", None) or []
-        for tc in tool_calls:
-            func = getattr(tc, "function", None)
-            tool_name: str = getattr(func, "name", "") if func else ""
-            if "agent" in tool_name.lower():
-                # This is a routing call to a sub-agent. Build a CamelCase display
-                # name with no stray spaces (e.g. call_ai_runtime_agent ->
-                # "AIRuntimeAgent", call_threat_intel_agent -> "ThreatIntelAgent").
-                parts = tool_name.replace("call_", "").replace("_agent", "")
-                to_name = (
-                    "".join(
-                        "AI" if p.lower() == "ai" else p.capitalize()
-                        for p in parts.split("_")
+
+def _truncate(text: str, limit: int = 200) -> str:
+    return (text[:limit] + "...") if len(text) > limit else text
+
+
+def _result_text(content: Any) -> str:
+    """Best-effort string for a ``function_result`` payload."""
+    result = getattr(content, "result", None)
+    if result is None:
+        result = getattr(content, "output", None)
+    return str(result) if result is not None else ""
+
+
+def translate_update(update: Any, pending: dict[str, str]) -> list[AppSSEEvent]:
+    """Translate one ``AgentResponseUpdate`` into zero or more SSE events.
+
+    *pending* maps ``call_id`` -> tool name so a ``function_result`` (which
+    carries only ``call_id``) can be labelled with the tool that produced it.
+    Delegations to sub-agents (tool names containing ``agent``) surface as
+    ``agent_transfer``; their results are suppressed (the sub-agent's own text
+    already streamed as ``agent_message``).
+    """
+    events: list[AppSSEEvent] = []
+    for content in getattr(update, "contents", None) or []:
+        ctype = getattr(content, "type", None)
+
+        if ctype == "function_call":
+            name = getattr(content, "name", "") or ""
+            call_id = getattr(content, "call_id", None)
+            if call_id:
+                pending[call_id] = name
+            if "agent" in name.lower():
+                events.append(
+                    AppSSEEvent(
+                        type="agent_transfer",
+                        payload={"from": "OrchestratorAgent", "to": _agent_display_name(name)},
                     )
-                    + "Agent"
                 )
-                return AppSSEEvent(
-                    type="agent_transfer",
-                    payload={"from": "OrchestratorAgent", "to": to_name},
+            elif name in _APPROVAL_GATED_TOOLS:
+                args = getattr(content, "arguments", None)
+                events.append(
+                    AppSSEEvent(
+                        type="approval_required",
+                        payload={"tool": name, "args": args if isinstance(args, dict) else {}},
+                    )
                 )
-            if tool_name:
-                return AppSSEEvent(
-                    type="tool_call",
-                    payload={"tool": tool_name, "args": {}},
-                )
-
-    # ------------------------------------------------------------------
-    # Run step completed → tool result
-    # ------------------------------------------------------------------
-    elif event_type == AgentStreamEvent.THREAD_RUN_STEP_COMPLETED:
-        step = event_data
-        step_details = getattr(step, "step_details", None)
-        tool_calls = getattr(step_details, "tool_calls", None) or []
-        for tc in tool_calls:
-            func = getattr(tc, "function", None)
-            tool_name = getattr(func, "name", "") if func else ""
-            output = getattr(func, "output", "") if func else ""
-            output_str = str(output) if output else ""
-            summary = (output_str[:200] + "...") if len(output_str) > 200 else output_str
-            if tool_name:
-                return AppSSEEvent(
-                    type="tool_result",
-                    payload={"tool": tool_name, "result_summary": summary},
+            elif name:
+                args = getattr(content, "arguments", None)
+                events.append(
+                    AppSSEEvent(
+                        type="tool_call",
+                        payload={"tool": name, "args": args if isinstance(args, dict) else {}},
+                    )
                 )
 
-    # ------------------------------------------------------------------
-    # Message delta → streaming text chunk
-    # ------------------------------------------------------------------
-    elif event_type == AgentStreamEvent.THREAD_MESSAGE_DELTA:
-        chunk = event_data
-        delta = getattr(chunk, "delta", None)
-        content_parts = getattr(delta, "content", None) or []
-        for part in content_parts:
-            text_obj = getattr(part, "text", None)
-            text_val: str = getattr(text_obj, "value", "") if text_obj else ""
-            if text_val:
-                return AppSSEEvent(
-                    type="agent_message",
-                    payload={"text": text_val},
+        elif ctype == "function_result":
+            call_id = getattr(content, "call_id", None)
+            name = pending.get(call_id, "") if call_id else ""
+            if "agent" in name.lower():
+                continue
+            if name:
+                events.append(
+                    AppSSEEvent(
+                        type="tool_result",
+                        payload={"tool": name, "result_summary": _truncate(_result_text(content))},
+                    )
                 )
 
-    # ------------------------------------------------------------------
-    # Message completed → final full response
-    # ------------------------------------------------------------------
-    elif event_type == AgentStreamEvent.THREAD_MESSAGE_COMPLETED:
-        msg = event_data
-        text = ""
-        for part in getattr(msg, "content", None) or []:
-            text_obj = getattr(part, "text", None)
-            if text_obj:
-                text += getattr(text_obj, "value", "")
-        if text:
-            return AppSSEEvent(type="done", payload={"response": text})
+        elif ctype == "text":
+            text = getattr(content, "text", "") or ""
+            if text:
+                events.append(AppSSEEvent(type="agent_message", payload={"text": text}))
 
-    return None
+    return events

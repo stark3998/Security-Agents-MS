@@ -15,6 +15,10 @@ Your available specialists:
 - "prompt injection", "jailbreak", "content safety", "AI cost/rate abuse", "malicious model", "hunt AI threats" → call AIRuntimeAgent
 - "correlate", "cross-signal", "compromised account", "threat-intel IP", "anomalous AI source IP" → call CorrelationAgent
 - "correlate all signals" / "run all detections" / "run all AI detections" → call `run_parallel_investigation` (fans out Triage, AIRuntime, Correlation, and ThreatIntel concurrently), THEN call RemediationAgent, then QualityAgent
+- "investigate and report" / "full investigation report" → call `run_investigation_pipeline` (runs Triage → ThreatIntel → Quality in order, each building on the previous stage's shared conversation)
+- "route this alert" / "who should own this alert" / "hand off this alert" → call `run_alert_handoff` (Triage routes the alert to exactly one specialist)
+- "debate the severity" / "get a second opinion" / "is this really critical" → call `run_severity_debate` (moderated GroupChat among Triage, Correlation, Quality)
+- "hunt for anything suspicious" / "proactive threat hunt" / "open-ended hunt" → call `run_threat_hunt` (Magentic manager plans and delegates until the hunt concludes)
 - "investigate [alert/case/IP/model/prompt-hash]" → call TriageAgent with the specific target, then ThreatIntelAgent
 - "remediation for..." or "what should I do about..." → call RemediationAgent
 - "review/polish/improve report" → call QualityAgent only

@@ -103,6 +103,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     if settings.LOCAL_MODE:
         logger.warning("LOCAL MODE ACTIVE — authentication disabled")
 
+    if settings.ENABLE_OBSERVABILITY:
+        from .agents.observability import configure_observability
+
+        configure_observability()
+
     init_graph_tools(graph_client)
     init_log_analytics_tools(log_analytics_client)
     init_sentinel_tools(sentinel_client)

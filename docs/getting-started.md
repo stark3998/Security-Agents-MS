@@ -2,6 +2,12 @@
 
 This guide walks from a fresh clone to a running local instance, then covers the Azure setup required to connect to real data sources.
 
+> The fleet runs on the **Microsoft Agent Framework** (`agent-framework-*`
+> packages in `backend/requirements.txt`). `LOCAL_MODE=true` needs no Azure and
+> no model — it serves canned fixture streams. For what each framework capability
+> does and how the fleet uses it, see
+> [agent-framework/README.md](agent-framework/README.md).
+
 ---
 
 ## Prerequisites

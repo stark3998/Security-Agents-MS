@@ -2,7 +2,12 @@
 
 This document covers each of the seven agents in detail: their purpose, registered tools, decision logic, output format, and when they hand off. It also explains how to add a new agent and the reasoning behind the prompt structures.
 
-The v2 fleet adds two specialist agents — **AIRuntimeAgent** (AI-runtime threat detection) and **CorrelationAgent** (cross-signal correlation) — alongside the original Orchestrator, Triage, ThreatIntel, Remediation, and Quality agents. Both new agents run deterministic rule tools that emit MITRE ATLAS / OWASP LLM / NIST AI RMF / IR-playbook tags which must be preserved verbatim downstream. See [detections.md](detections.md) for the rule catalog.
+The v2 fleet adds two specialist agents — **AIRuntimeAgent** (AI-runtime threat detection) and **CorrelationAgent** (cross-signal correlation) — alongside the original Orchestrator, Triage, ThreatIntel, Remediation, and Quality agents (plus a neutral **ManagerAgent** used to moderate the GroupChat and Magentic orchestrations). Both new specialists run deterministic rule tools that emit MITRE ATLAS / OWASP LLM / NIST AI RMF / IR-playbook tags which must be preserved verbatim downstream. See [detections.md](detections.md) for the rule catalog.
+
+> Agents are built on the Microsoft Agent Framework via `FoundryChatClient.as_agent(...)`.
+> For the framework capability reference (tools, orchestrations, workflows, MCP,
+> A2A, middleware, memory, HITL, observability, etc.) see
+> [agent-framework/README.md](agent-framework/README.md).
 
 ---
 
@@ -14,16 +19,30 @@ The v2 fleet adds two specialist agents — **AIRuntimeAgent** (AI-runtime threa
 
 ### Registered Tools
 
+The orchestrator delegates to the six specialists (each exposed as a tool via
+`agent.as_tool()`) and can fan work out through Agent Framework orchestrations:
+
 | Tool (function name) | What it does |
 |---|---|
-| `call_triage_agent(task: str)` | Creates a Foundry thread for TriageAgent, posts `task`, runs to completion, returns the final agent message text |
-| `call_ai_runtime_agent(task: str)` | Same pattern, targets AIRuntimeAgent (AI-runtime threat detection) |
-| `call_correlation_agent(task: str)` | Same pattern, targets CorrelationAgent (cross-signal correlation) |
-| `call_threat_intel_agent(task: str)` | Same pattern, targets ThreatIntelAgent |
-| `call_remediation_agent(task: str)` | Same pattern, targets RemediationAgent |
-| `call_quality_agent(task: str)` | Same pattern, targets QualityAgent |
+| `call_triage_agent(task)` | Delegate sign-in/alert triage to TriageAgent (`as_tool`) |
+| `call_ai_runtime_agent(task)` | Delegate AI-runtime detection to AIRuntimeAgent (`as_tool`) |
+| `call_correlation_agent(task)` | Delegate cross-signal correlation to CorrelationAgent (`as_tool`) |
+| `call_threat_intel_agent(task)` | Delegate threat-intel enrichment to ThreatIntelAgent (`as_tool`) |
+| `call_remediation_agent(task)` | Delegate remediation guidance to RemediationAgent (`as_tool`) |
+| `call_quality_agent(task)` | Delegate report review to QualityAgent (`as_tool`) |
+| `run_parallel_investigation(task)` | Fan out to Triage+AIRuntime+Correlation+ThreatIntel via `ConcurrentBuilder`, merge briefs |
+| `run_investigation_pipeline(task)` | Ordered Triage → ThreatIntel → Quality via `SequentialBuilder` |
+| `run_alert_handoff(task)` | Route one alert to a specialist via `HandoffBuilder` |
+| `run_severity_debate(task)` | Moderated severity debate via `GroupChatBuilder` (ManagerAgent selects speakers) |
+| `run_threat_hunt(task)` | Open-ended hunt via `MagenticBuilder` (planning manager) |
 
-These are closures defined in `AgentRegistry._build_routing_tools()`. They capture the sub-agent IDs at startup. Each closure calls `_run_sub_agent(foundry, agent_id, task)`, which uses `asyncio.to_thread` to run the synchronous SDK calls without blocking the event loop.
+These are built in `AgentRegistry._build_orchestrator_tools()`: the six
+delegations come from `specialist.as_tool(name="call_*_agent", arg_name="task")`,
+and the five orchestration closures build the corresponding workflow and run it.
+The orchestrator also carries `AuditLoggingMiddleware` + `SecurityGuardMiddleware`
+(the guard short-circuits prompt-injection attempts). When the
+`ENABLE_REMOTE_SOC_A2A` flag is set, a remote partner-SOC agent is added as an
+extra `call_remote_soc` delegation over A2A.
 
 ### Decision Logic
 
@@ -42,7 +61,19 @@ The Orchestrator's prompt specifies explicit routing rules:
   -> CorrelationAgent
 
 "correlate all signals" / "run all AI detections"
-  -> AIRuntimeAgent, then CorrelationAgent, then QualityAgent
+  -> run_parallel_investigation (Concurrent fan-out), then Remediation, then Quality
+
+"investigate and report"
+  -> run_investigation_pipeline (Sequential Triage -> ThreatIntel -> Quality)
+
+"route this alert" / "who should own this alert"
+  -> run_alert_handoff (Handoff routing)
+
+"debate the severity" / "get a second opinion"
+  -> run_severity_debate (GroupChat)
+
+"hunt for anything suspicious" / "proactive threat hunt"
+  -> run_threat_hunt (Magentic)
 
 "investigate [alert/case/IP/model/prompt-hash]"
   -> TriageAgent (with target), then ThreatIntelAgent
@@ -79,7 +110,11 @@ The Orchestrator synthesises all sub-agent responses into a single Markdown repo
 
 ### Handoff Conditions
 
-The Orchestrator calls sub-agents synchronously (one at a time, passing output as input to the next). It does not call agents in parallel. The final response is only emitted once all necessary sub-agents have completed and the report has been synthesised.
+The Orchestrator sequences specialists by calling their `as_tool` delegations one
+after another (passing each output as the next input), or fans them out in
+parallel via `run_parallel_investigation` (`ConcurrentBuilder`). The final
+response is only emitted once the necessary sub-agents have completed and the
+report has been synthesised.
 
 ---
 
@@ -280,12 +315,18 @@ Returns enriched findings to the Orchestrator, which passes them to RemediationA
 
 ### Registered Tools
 
-None. The RemediationAgent has no tools registered. It reasons purely over the text it receives.
+None by default — the RemediationAgent is a read-only advisor that reasons over
+the text it receives:
 
-From `registry.py`:
 ```python
-remediation_tools: list = []  # read-only advisor — no tools needed
+tools=self._remediation_tools()   # [] by default
 ```
+
+When the `ENABLE_APPROVAL_REMEDIATION` flag is set, it instead carries three
+approval-gated write tools (`disable_user_account`, `isolate_device`,
+`revoke_sessions`), each declared `@tool(approval_mode="always_require")` so the
+framework pauses for analyst approval before executing. See
+[agent-framework/05-middleware-and-approval.md](agent-framework/05-middleware-and-approval.md).
 
 The prompt reinforces this:
 ```
@@ -332,12 +373,7 @@ Returns recommendations to the Orchestrator, which passes the combined triage + 
 
 ### Registered Tools
 
-None. Pure LLM reasoning over received text.
-
-From `registry.py`:
-```python
-quality_tools: list = []
-```
+None. Pure LLM reasoning over received text (`tools=[]`).
 
 ### Decision Logic
 
@@ -385,16 +421,23 @@ Create `backend/src/prompts/{name}.md`. Follow the existing patterns:
 - List specific tool names and when to use each.
 - Specify the exact output format (table columns, section headers).
 
-### Step 2: Register tools in `registry.py`
+### Step 2: Register the agent in `registry.py`
 
-In `AgentRegistry.initialize()`, import your tool functions and add them to a `{name}_tools` list:
+In `AgentRegistry.initialize()`, import your tool functions and build the agent
+from the chat client:
 
 ```python
 from ..tools.my_new_tools import my_tool_function, another_tool
 
-new_agent_tools = [my_tool_function, another_tool]
-new_agent_id = await self._create_agent("my_new_agent", new_agent_tools)
+my_new_agent = client.as_agent(
+    name="MyNewAgent",
+    instructions=load_prompt("my_new_agent"),
+    require_per_service_call_history_persistence=True,
+    tools=[my_tool_function, another_tool],   # plain callables are auto-wrapped
+)
 ```
+
+Add it to `self._agents` so `get_agent("my_new_agent")` resolves.
 
 ### Step 3: Write the tool functions
 
@@ -418,20 +461,21 @@ async def my_tool_function(query: str, hours_back: int = 24) -> str:
 
 Tool functions use module-level singleton clients injected by `init_*_tools()` functions. Follow the pattern in `graph_tools.py`.
 
-### Step 4: Add a routing tool to the Orchestrator
+### Step 4: Add a delegation tool to the Orchestrator
 
-In `_build_routing_tools()`, add a new closure:
+In `_build_orchestrator_tools()`, expose the new agent as a delegation tool:
 
 ```python
-async def call_my_new_agent(task: str) -> str:
-    """Delegate [description] to the MyNewAgent.
-
-    task: the investigation request as a plain-English string.
-    """
-    return await _run_sub_agent(foundry, new_agent_id, task)
+my_new_agent.as_tool(
+    name="call_my_new_agent",
+    arg_name="task",
+    description="Delegate [description] to the MyNewAgent.",
+)
 ```
 
-Add it to the returned list.
+Add it to the returned list (the orchestrator picks it up as a tool named
+`call_my_new_agent`; the `agent` in the name makes the UI render an
+`agent_transfer`).
 
 ### Step 5: Update the Orchestrator prompt
 
@@ -446,7 +490,7 @@ Add the new agent to the specialist list in `backend/src/prompts/orchestrator.md
 
 ### Step 6: Test
 
-In LOCAL_MODE, the agent will get a mock ID and won't contact Azure. Write a unit test in `backend/tests/test_tools.py` following the pattern in existing tests, mocking the client singleton.
+In LOCAL_MODE no agents are built — the chat route serves a canned fixture stream — so add a unit test in `backend/tests/test_tools.py` (or `test_registry.py`) following the existing patterns, mocking the client singleton or the tool clients.
 
 ---
 

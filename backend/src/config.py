@@ -98,6 +98,19 @@ class Settings(BaseSettings):
     # When True: skip all Azure auth; return mock data from every client
     LOCAL_MODE: bool = False
 
+    # ---- Agent Framework capability toggles (all off by default) ----
+    # Observability: enable OpenTelemetry instrumentation at startup.
+    ENABLE_OBSERVABILITY: bool = False
+    # MCP: add a remote threat-intel MCP server as a ThreatIntelAgent tool.
+    ENABLE_MCP_THREAT_INTEL: bool = False
+    MCP_THREAT_INTEL_URL: str = ""
+    # A2A: expose a remote partner-SOC agent as an orchestrator delegation tool.
+    ENABLE_REMOTE_SOC_A2A: bool = False
+    REMOTE_SOC_A2A_URL: str = ""
+    # Approval-gated remediation: give the RemediationAgent write tools that
+    # require analyst approval (default RemediationAgent stays read-only).
+    ENABLE_APPROVAL_REMEDIATION: bool = False
+
     # Deployment environment. Guards against LOCAL_MODE (which disables auth +
     # RBAC and returns an all-projects admin mock user) ever running in a
     # deployed environment: LOCAL_MODE is only permitted when ENVIRONMENT is not
