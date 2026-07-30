@@ -53,7 +53,17 @@ async function errorFrom(res: Response): Promise<Error> {
 /** Parses a JSON response, throwing a descriptive error on non-2xx. */
 async function parse<T>(res: Response): Promise<T> {
   if (!res.ok) throw await errorFrom(res);
-  return (await res.json()) as T;
+  const text = await res.text();
+  if (!text) {
+    throw new Error(
+      "Empty response from the server — is the backend API running on port 8000?"
+    );
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error("Received a malformed (non-JSON) response from the server.");
+  }
 }
 
 async function request<T>(

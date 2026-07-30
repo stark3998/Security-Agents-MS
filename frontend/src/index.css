@@ -90,6 +90,17 @@
   scrollbar-color: rgb(var(--c-border)) transparent;
 }
 
+/* Flowing dashed connector for the documentation data-flow diagrams. */
+@keyframes flow-dash {
+  to {
+    stroke-dashoffset: -20;
+  }
+}
+.animate-flow-dash {
+  stroke-dasharray: 4 6;
+  animation: flow-dash 0.9s linear infinite;
+}
+
 /*
  * Reduced-motion guard for pure-CSS looping animations. Framer Motion's m.*
  * components are covered globally by <MotionConfig reducedMotion="user">, but the
@@ -98,7 +109,8 @@
  */
 @media (prefers-reduced-motion: reduce) {
   .animate-shimmer,
-  .animate-caret-blink {
+  .animate-caret-blink,
+  .animate-flow-dash {
     animation: none !important;
   }
 }

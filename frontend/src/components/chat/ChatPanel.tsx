@@ -5,7 +5,7 @@ import { AnimatePresence, m } from "motion/react";
 import { MessageBubble } from "./MessageBubble";
 import { InputBar } from "./InputBar";
 import { ThinkingIndicator } from "./ThinkingIndicator";
-import { AlertIcon, ArrowDownIcon, PlusIcon, RetryIcon, ShieldIcon } from "../ui/icons";
+import { AlertIcon, ArrowDownIcon, BookIcon, PlusIcon, RetryIcon, ShieldIcon } from "../ui/icons";
 import type { Message } from "../../types/events";
 
 interface Props {
@@ -19,6 +19,8 @@ interface Props {
   noProject?: boolean;
   /** Opens the drawer in create mode from the welcome hero CTA. */
   onCreateProject?: () => void;
+  /** Opens the in-app documentation page from the welcome hero. */
+  onOpenDocs?: () => void;
 }
 
 const TRY_PROMPTS = [
@@ -38,6 +40,7 @@ export function ChatPanel({
   onRetry,
   noProject = false,
   onCreateProject,
+  onOpenDocs,
 }: Props) {
   const scrollRef = useRef<HTMLElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -113,6 +116,7 @@ export function ChatPanel({
             isStreaming={isStreaming}
             noProject={noProject}
             onCreateProject={onCreateProject}
+            onOpenDocs={onOpenDocs}
           />
         ) : (
           <div className="mx-auto flex max-w-3xl flex-col gap-5">
@@ -212,6 +216,7 @@ interface HeroProps {
   isStreaming: boolean;
   noProject: boolean;
   onCreateProject?: () => void;
+  onOpenDocs?: () => void;
 }
 
 function WelcomeHero({
@@ -219,6 +224,7 @@ function WelcomeHero({
   isStreaming,
   noProject,
   onCreateProject,
+  onOpenDocs,
 }: HeroProps) {
   return (
     <div className="flex h-full flex-col items-center justify-center text-center">
@@ -281,6 +287,19 @@ function WelcomeHero({
               </m.button>
             ))}
           </div>
+        )}
+        {onOpenDocs && (
+          <m.button
+            type="button"
+            onClick={onOpenDocs}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ delay: 0.4, duration: 0.3 }}
+            className="mx-auto mt-6 inline-flex items-center gap-1.5 text-xs font-medium text-muted transition-colors hover:text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-canvas rounded"
+          >
+            <BookIcon width={14} height={14} />
+            New here? Read the docs &rarr;
+          </m.button>
         )}
       </m.div>
     </div>

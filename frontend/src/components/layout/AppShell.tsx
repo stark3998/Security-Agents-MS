@@ -6,12 +6,15 @@ import { LeftSidebar } from "./LeftSidebar";
 import { RightPanel } from "./RightPanel";
 import { ThemeToggle } from "./ThemeToggle";
 import { ChatPanel } from "../chat/ChatPanel";
+import { DocsPage } from "../docs/DocsPage";
 import { ProjectSwitcher } from "../projects/ProjectSwitcher";
 import { ProjectDrawer, type DrawerMode } from "../projects/ProjectDrawer";
-import { RocketIcon, ShieldIcon } from "../ui/icons";
+import { BookIcon, RocketIcon, ShieldIcon } from "../ui/icons";
 import { useSSE } from "../../hooks/useSSE";
 import { useTracker } from "../../hooks/useTracker";
 import { useProject } from "../../context/ProjectProvider";
+
+type View = "chat" | "docs";
 
 export function AppShell() {
   const { messages, workflowTrace, isStreaming, error, sendMessage, clearChat, retry } =
@@ -19,6 +22,17 @@ export function AppShell() {
   const tracker = useTracker();
   const { selectedProjectId } = useProject();
   const noProject = !selectedProjectId;
+
+  const [view, setView] = useState<View>(() =>
+    new URLSearchParams(window.location.search).has("doc") ? "docs" : "chat",
+  );
+
+  const toggleView = () =>
+    setView((v) => {
+      const next: View = v === "docs" ? "chat" : "docs";
+      if (next === "chat") window.history.replaceState(null, "", window.location.pathname);
+      return next;
+    });
 
   // Config drawer state: closed, creating, or managing a specific project.
   const [drawer, setDrawer] = useState<{
@@ -64,6 +78,21 @@ export function AppShell() {
         </span>
 
         <div className="ml-auto flex items-center gap-2">
+          <m.button
+            type="button"
+            whileHover={{ y: -1 }}
+            whileTap={{ scale: 0.96 }}
+            onClick={() => toggleView()}
+            aria-pressed={view === "docs"}
+            className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+              view === "docs"
+                ? "border-primary/50 bg-primary/12 text-primary-chip"
+                : "border-border bg-surface-2 text-muted hover:border-primary/50 hover:text-fg"
+            }`}
+          >
+            <BookIcon width={15} height={15} />
+            {view === "docs" ? "Back to app" : "Docs"}
+          </m.button>
           <ThemeToggle />
           <m.button
             type="button"
@@ -79,27 +108,34 @@ export function AppShell() {
       </header>
 
       {/* Body */}
-      <div className="flex w-full flex-1 overflow-hidden">
-        <LeftSidebar
-          workflowTrace={workflowTrace}
-          onSendMessage={sendMessage}
-          onClear={clearChat}
-          isStreaming={isStreaming}
-          noProject={noProject}
-        />
-        <main className="min-w-0 flex-1 overflow-hidden">
-          <ChatPanel
-            messages={messages}
-            isStreaming={isStreaming}
-            error={error}
+      {view === "docs" ? (
+        <div className="flex w-full flex-1 overflow-hidden">
+          <DocsPage />
+        </div>
+      ) : (
+        <div className="flex w-full flex-1 overflow-hidden">
+          <LeftSidebar
+            workflowTrace={workflowTrace}
             onSendMessage={sendMessage}
-            onRetry={retry}
+            onClear={clearChat}
+            isStreaming={isStreaming}
             noProject={noProject}
-            onCreateProject={openCreate}
           />
-        </main>
-        <RightPanel tracker={tracker} onInvestigate={sendMessage} />
-      </div>
+          <main className="min-w-0 flex-1 overflow-hidden">
+            <ChatPanel
+              messages={messages}
+              isStreaming={isStreaming}
+              error={error}
+              onSendMessage={sendMessage}
+              onRetry={retry}
+              noProject={noProject}
+              onCreateProject={openCreate}
+              onOpenDocs={() => setView("docs")}
+            />
+          </main>
+          <RightPanel tracker={tracker} onInvestigate={sendMessage} />
+        </div>
+      )}
 
       {/* Project configuration drawer */}
       <ProjectDrawer
