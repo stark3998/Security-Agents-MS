@@ -91,14 +91,21 @@ class GraphClient:
             logger.warning("LOCAL MODE ACTIVE — GraphClient returning fixture data")
             return
 
-        from azure.identity import ClientSecretCredential  # type: ignore[import-untyped]
+        from azure.identity import (  # type: ignore[import-untyped]
+            ClientSecretCredential,
+            DefaultAzureCredential,
+        )
         from msgraph import GraphServiceClient  # type: ignore[import-untyped]
 
-        credential = ClientSecretCredential(
-            tenant_id=settings.AZURE_TENANT_ID,
-            client_id=settings.AZURE_CLIENT_ID,
-            client_secret=settings.AZURE_CLIENT_SECRET.get_secret_value(),
-        )
+        tenant = settings.AZURE_TENANT_ID
+        client_id = settings.AZURE_CLIENT_ID
+        secret = settings.AZURE_CLIENT_SECRET.get_secret_value()
+        if tenant and client_id and secret:
+            credential = ClientSecretCredential(
+                tenant_id=tenant, client_id=client_id, client_secret=secret
+            )
+        else:
+            credential = DefaultAzureCredential()
         self._graph: GraphServiceClient | None = GraphServiceClient(  # type: ignore[assignment]
             credentials=credential,
             scopes=["https://graph.microsoft.com/.default"],
