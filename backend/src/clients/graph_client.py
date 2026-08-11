@@ -187,17 +187,15 @@ class GraphClient:
         )
         items: list[dict] = []
 
-        async def _page_callback(page_data) -> bool:  # type: ignore[return]
-            for item in page_data:
-                items.append(_strip_odata(item.__dict__))
+        def _page_callback(item) -> bool:
+            items.append(_strip_odata(item.__dict__))
             return True
 
         page_iterator = PageIterator(
-            response=result,
-            request_adapter=self._graph.request_adapter,  # type: ignore[union-attr]
-            callback=_page_callback,
+            result,
+            self._graph.request_adapter,  # type: ignore[union-attr]
         )
-        await page_iterator.iterate()
+        await page_iterator.iterate(_page_callback)
         return items
 
     async def get_risky_users(self, risk_level: str = "high") -> list[dict]:
@@ -267,17 +265,15 @@ class GraphClient:
         )
         items: list[dict] = []
 
-        async def _page_callback(page_data) -> bool:  # type: ignore[return]
-            for item in page_data:
-                items.append(_strip_odata(item.__dict__))
+        def _page_callback(item) -> bool:
+            items.append(_strip_odata(item.__dict__))
             return True
 
         page_iterator = PageIterator(
-            response=result,
-            request_adapter=self._graph.request_adapter,  # type: ignore[union-attr]
-            callback=_page_callback,
+            result,
+            self._graph.request_adapter,  # type: ignore[union-attr]
         )
-        await page_iterator.iterate()
+        await page_iterator.iterate(_page_callback)
         return items
 
 
