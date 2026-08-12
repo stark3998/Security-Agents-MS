@@ -4,21 +4,22 @@
 // initial chunk graph. Never call this in local mode.
 
 import { msalInstance } from "./msalInstance";
-import { apiScopes } from "./msalConfig";
+import { loginScopes } from "./msalConfig";
 
 /**
- * Acquires an access token silently, falling back to a popup only if silent
- * acquisition fails. Returns null when there is no active account.
+ * Acquires the ID token silently, falling back to a popup only if silent
+ * acquisition fails. Returns null when there is no active account. The backend
+ * validates the ID token (aud = client id), so we send idToken, not accessToken.
  */
 export async function acquireToken(): Promise<string | null> {
   const account = msalInstance.getActiveAccount();
   if (!account) return null;
 
   try {
-    const result = await msalInstance.acquireTokenSilent({ scopes: apiScopes, account });
-    return result.accessToken;
+    const result = await msalInstance.acquireTokenSilent({ scopes: loginScopes, account });
+    return result.idToken;
   } catch {
-    const result = await msalInstance.acquireTokenPopup({ scopes: apiScopes });
-    return result.accessToken;
+    const result = await msalInstance.acquireTokenPopup({ scopes: loginScopes });
+    return result.idToken;
   }
 }

@@ -17,7 +17,11 @@ interface AuthProviderProps {
  * renders children directly — no MSAL, no redirects, MSAL never downloaded.
  */
 export function AuthProvider({ children }: AuthProviderProps) {
+  // eslint-disable-next-line no-console
+  console.log("[auth] AuthProvider render — isLocal =", isLocal);
   if (isLocal) {
+    // eslint-disable-next-line no-console
+    console.warn("[auth] LOCAL branch active — MSAL disabled, NO login will trigger");
     return <>{children}</>;
   }
 

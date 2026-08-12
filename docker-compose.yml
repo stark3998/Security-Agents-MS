@@ -13,10 +13,11 @@ services:
       - ./backend/src:/app/src
     command: uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/health').status==200 else 1)"]
       interval: 10s
       timeout: 5s
       retries: 3
+      start_period: 40s
 
   frontend:
     build: ./frontend
@@ -24,6 +25,8 @@ services:
       - "5173:5173"
     env_file:
       - .env
+    environment:
+      API_PROXY_TARGET: http://backend:8000
     volumes:
       - ./frontend/src:/app/src
     depends_on:

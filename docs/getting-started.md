@@ -126,12 +126,17 @@ Note the `password` field — this is your `AZURE_CLIENT_SECRET`. Store it in Ke
 az ad app create \
   --display-name "SecOps Fleet Frontend" \
   --sign-in-audience AzureADMyOrg \
-  --web-redirect-uris "http://localhost:5173" "https://<your-prod-domain>"
+  --spa-redirect-uris "http://localhost:5173/" "https://<your-prod-domain>/"
 ```
+
+> The redirect URIs must be registered under the **Single-page application (SPA)**
+> platform, not **Web**. MSAL browser uses cross-origin token redemption, which
+> Entra permits only for SPA clients — a Web registration fails with
+> `AADSTS9002326`. Include the trailing slash so the URI matches what MSAL sends.
 
 In the portal, on the frontend registration:
 1. Go to "Authentication" > Add platform > Single-page application.
-2. Set redirect URI: `http://localhost:5173` for dev.
+2. Set redirect URI: `http://localhost:5173/` for dev.
 3. Enable: Access tokens, ID tokens.
 4. Go to "API permissions" > "Add a permission" > "My APIs".
 5. Select the backend API and grant `access_as_user`.
@@ -292,7 +297,7 @@ docker-compose restart backend
 
 If `VITE_AZURE_CLIENT_ID` is set but incorrect, MSAL will redirect repeatedly. Either:
 - Set `VITE_AZURE_CLIENT_ID=local-dev-client` to force `LOCAL_MODE` on the frontend, or
-- Verify the app registration redirect URI matches exactly: `http://localhost:5173`
+- Verify the app registration redirect URI matches exactly: `http://localhost:5173/` (registered under the SPA platform, with the trailing slash)
 
 **"Unable to fetch JWKS" on first request**
 

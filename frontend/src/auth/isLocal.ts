@@ -9,3 +9,11 @@
 export const isLocal =
   !import.meta.env.VITE_AZURE_CLIENT_ID ||
   import.meta.env.VITE_AZURE_CLIENT_ID === "local-dev-client";
+
+// eslint-disable-next-line no-console
+console.log(
+  "[auth] isLocal =", isLocal,
+  "| VITE_AZURE_CLIENT_ID =", import.meta.env.VITE_AZURE_CLIENT_ID,
+  "| VITE_AZURE_TENANT_ID =", import.meta.env.VITE_AZURE_TENANT_ID,
+  "| VITE_ENTRA_AUDIENCE =", import.meta.env.VITE_ENTRA_AUDIENCE,
+);
