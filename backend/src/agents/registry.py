@@ -69,6 +69,7 @@ class AgentRegistry:
         "ai_runtime",
         "remediation",
         "quality",
+        "hunt",
         "orchestrator",
     ]
 
@@ -119,6 +120,22 @@ class AgentRegistry:
             correlate_threat_intel_ip,
             query_threat_intel_indicators_table,
         )
+        from ..tools.hunt_tools import (
+            conclude_hunt,
+            evaluate_hypothesis,
+            generate_hypothesis,
+        )
+        from ..tools.hunt_detection_tools import (
+            detect_ai_resource_provisioning_anomaly,
+            detect_bulk_export_anomaly,
+            detect_model_registry_manipulation,
+            detect_oauth_consent_phishing,
+            detect_sensitive_prompt_exfil,
+            detect_service_principal_anomaly,
+            detect_subscription_privilege_escalation,
+            detect_token_replay_impossible_travel,
+        )
+        from ..tools.catalog_tools import get_coverage_by_technique, list_detection_patterns
 
         client = self._foundry.chat_client
 
@@ -201,9 +218,49 @@ class AgentRegistry:
             ),
             tools=[],
         )
+        hunt = client.as_agent(
+            name="HuntAgent",
+            instructions=load_prompt("hunt"),
+            require_per_service_call_history_persistence=True,
+            tools=[
+                # Hypothesis loop tools
+                generate_hypothesis,
+                evaluate_hypothesis,
+                conclude_hunt,
+                # AI runtime signal gathering
+                detect_prompt_injection,
+                detect_content_safety_burst,
+                detect_rate_limit_cost_abuse,
+                detect_coordinated_prompt_attack,
+                detect_malicious_ai_model,
+                # Cross-signal correlation
+                correlate_anomalous_source_ip,
+                correlate_compromised_account,
+                correlate_app_telemetry_defender,
+                correlate_threat_intel_ip,
+                # Identity / cloud detection (AITD-010..017)
+                detect_service_principal_anomaly,
+                detect_oauth_consent_phishing,
+                detect_token_replay_impossible_travel,
+                detect_bulk_export_anomaly,
+                detect_sensitive_prompt_exfil,
+                detect_ai_resource_provisioning_anomaly,
+                detect_subscription_privilege_escalation,
+                detect_model_registry_manipulation,
+                # Single-signal readers
+                query_genai_content,
+                query_azure_diagnostics,
+                query_apim_logs,
+                safe_query_signin_logs,
+                query_security_alerts,
+                # Catalog discovery
+                list_detection_patterns,
+                get_coverage_by_technique,
+            ],
+        )
 
         orchestrator_tools = self._build_orchestrator_tools(
-            triage, threat_intel, correlation, ai_runtime, remediation, quality, manager
+            triage, threat_intel, correlation, ai_runtime, remediation, quality, manager, hunt
         )
         from .middleware import AuditLoggingMiddleware, SecurityGuardMiddleware
 
@@ -221,6 +278,7 @@ class AgentRegistry:
             "ai_runtime": ai_runtime,
             "remediation": remediation,
             "quality": quality,
+            "hunt": hunt,
             "manager": manager,
             "orchestrator": orchestrator,
         }
@@ -285,6 +343,7 @@ class AgentRegistry:
         remediation: Any,
         quality: Any,
         manager: Any,
+        hunt: Any = None,
     ) -> list:
         """Return the orchestrator's toolset: specialist delegations + orchestrations."""
         from agent_framework.orchestrations import (
@@ -327,6 +386,19 @@ class AgentRegistry:
                 description="Have the QualityAgent review and polish the combined security report.",
             ),
         ]
+        # HuntAgent is optional — only wired when available (hunt=None in LOCAL_MODE tests)
+        if hunt is not None:
+            specialists.append(
+                hunt.as_tool(
+                    name="call_hunt_agent",
+                    arg_name="task",
+                    description=(
+                        "Run a hypothesis-driven, adaptive threat hunt via the HuntAgent. "
+                        "Use for structured IOC-led hunts, hypothesis-driven investigation, "
+                        "or when 'hunt for X' with a specific target is given."
+                    ),
+                )
+            )
 
         async def run_parallel_investigation(task: str) -> str:
             """Fan out to Triage, AIRuntime, Correlation and ThreatIntel concurrently — use for "correlate all signals" / "run all detections" requests.
@@ -402,17 +474,19 @@ class AgentRegistry:
             return _merge_outputs(["Debate Outcome"], outputs[-1:]) if outputs else ""
 
         async def run_threat_hunt(task: str) -> str:
-            """Run an open-ended Magentic threat hunt with a planning manager.
+            """Run an open-ended Magentic threat hunt with HuntAgent as the primary hypothesis driver.
 
-            A Magentic manager plans and delegates across Triage, AIRuntime,
-            Correlation, and ThreatIntel until the hunt concludes. Use for broad,
-            unscoped "hunt for anything suspicious" / "proactive threat hunt"
-            requests where no fixed step list exists.
+            HuntAgent drives the hypothesis chain; Triage, AIRuntime, Correlation, and
+            ThreatIntel provide specialised signal gathering. The Magentic manager
+            orchestrates until concluded. Use for broad "hunt for anything suspicious" /
+            "proactive threat hunt" requests.
 
             task: the hunt objective as a plain-English string.
             """
+            base_participants = [triage, ai_runtime, correlation, threat_intel]
+            participants = ([hunt, *base_participants] if hunt is not None else base_participants)
             workflow = MagenticBuilder(
-                participants=[triage, ai_runtime, correlation, threat_intel],
+                participants=participants,
                 manager_agent=manager,
             ).build()
             result = await workflow.run(task)

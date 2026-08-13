@@ -39,6 +39,8 @@ from .routers.projects import router as projects_router
 from .tools.ai_runtime_tools import init_ai_runtime_tools
 from .tools.correlation_tools import init_correlation_tools
 from .tools.graph_tools import init_graph_tools
+from .tools.hunt_detection_tools import init_hunt_detection_tools
+from .tools.hunt_tools import init_hunt_tools
 from .tools.log_analytics_tools import init_log_analytics_tools
 from .tools.sentinel_tools import init_sentinel_tools
 
@@ -119,6 +121,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         preview_enabled=settings.AI_RUNTIME_PREVIEW_TABLES_ENABLED,
     )
     init_correlation_tools(
+        log_analytics_client,
+        defender_client,
+        preview_enabled=settings.AI_RUNTIME_PREVIEW_TABLES_ENABLED,
+    )
+    init_hunt_tools(foundry_client, local_mode=settings.LOCAL_MODE)
+    init_hunt_detection_tools(
         log_analytics_client,
         defender_client,
         preview_enabled=settings.AI_RUNTIME_PREVIEW_TABLES_ENABLED,

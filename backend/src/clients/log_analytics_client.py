@@ -425,6 +425,75 @@ _FIXTURE_AAD_RISKY_AGENTS: list[dict] = [
     },
 ]
 
+# --- AuditLogs fixture (Entra ID / RBAC / service principal operations) -----
+#
+# Consistent with the attack story: carol@contoso.com is the threat actor;
+# ml-pipeline-sp@contoso.com is a known-good SP. unknown-admin@contoso.com
+# appears only in the "current window" to trigger AITD-015 provisioning anomaly.
+
+_FIXTURE_AUDIT_LOGS: list[dict] = [
+    {
+        "TimeGenerated": "2026-06-30T12:55:00Z",
+        "OperationName": "Add service principal",
+        "Category": "ServicePrincipalManagement",
+        "InitiatedBy_User_UserPrincipalName": "carol@contoso.com",
+        "TargetResources": "ai-sp-001",
+        "Result": "success",
+        "ResourceGroup": "rg-ai-prod",
+        "ResourceType": "Microsoft.CognitiveServices",
+    },
+    {
+        "TimeGenerated": "2026-06-30T12:58:00Z",
+        "OperationName": "Consent to application",
+        "Category": "ApplicationManagement",
+        "InitiatedBy_User_UserPrincipalName": "carol@contoso.com",
+        "TargetResources": "exfil-app-42",
+        "Result": "success",
+        "ResourceGroup": "",
+        "ResourceType": "",
+    },
+    {
+        "TimeGenerated": "2026-06-30T12:50:00Z",
+        "OperationName": "Microsoft.CognitiveServices/accounts/deployments/write",
+        "Category": "Administrative",
+        "InitiatedBy_User_UserPrincipalName": "unknown-admin@contoso.com",
+        "TargetResources": "gpt-4o-shadow",
+        "Result": "success",
+        "ResourceGroup": "rg-ai-shadow",
+        "ResourceType": "Microsoft.CognitiveServices/accounts/deployments",
+    },
+    {
+        "TimeGenerated": "2026-06-30T13:00:00Z",
+        "OperationName": "Microsoft.Authorization/roleAssignments/write",
+        "Category": "Policy",
+        "InitiatedBy_User_UserPrincipalName": "carol@contoso.com",
+        "TargetResources": "Contributor on rg-ai-prod",
+        "Result": "success",
+        "ResourceGroup": "rg-ai-prod",
+        "ResourceType": "Microsoft.Authorization/roleAssignments",
+    },
+    {
+        "TimeGenerated": "2026-06-30T13:02:00Z",
+        "OperationName": "Microsoft.MachineLearningServices/registries/write",
+        "Category": "Administrative",
+        "InitiatedBy_User_UserPrincipalName": "carol@contoso.com",
+        "TargetResources": "llama-uploaded-v2",
+        "Result": "success",
+        "ResourceGroup": "rg-ai-prod",
+        "ResourceType": "Microsoft.MachineLearningServices/registries",
+    },
+    {
+        "TimeGenerated": "2026-06-30T12:45:00Z",
+        "OperationName": "Add service principal",
+        "Category": "ServicePrincipalManagement",
+        "InitiatedBy_User_UserPrincipalName": "ml-pipeline-sp@contoso.com",
+        "TargetResources": "ml-pipeline-sp",
+        "Result": "success",
+        "ResourceGroup": "rg-ml-prod",
+        "ResourceType": "Microsoft.MachineLearningServices",
+    },
+]
+
 # Projected/preview tables gated behind AI_RUNTIME_PREVIEW_TABLES_ENABLED.
 _PREVIEW_TABLES = frozenset(
     {"ASimAgentEventLogs", "AADAgentRiskEvents", "AADRiskyAgents"}
@@ -441,6 +510,7 @@ _FIXTURES_BY_TABLE: dict[str, list[dict]] = {
     "ASimAgentEventLogs": _FIXTURE_ASIM_AGENT_EVENTS,
     "AADAgentRiskEvents": _FIXTURE_AAD_AGENT_RISK,
     "AADRiskyAgents": _FIXTURE_AAD_RISKY_AGENTS,
+    "AuditLogs": _FIXTURE_AUDIT_LOGS,
 }
 
 

@@ -20,6 +20,8 @@ class FoundryClient:
 
     def __init__(self, settings: Settings) -> None:
         self._model = settings.AZURE_FOUNDRY_MODEL
+        # Stored unconditionally so complete() can reference it without AttributeError.
+        self._project_endpoint = settings.AZURE_FOUNDRY_PROJECT_ENDPOINT
 
         if settings.LOCAL_MODE:
             logger.warning("LOCAL MODE ACTIVE — FoundryClient running with no Azure connection")
@@ -48,3 +50,32 @@ class FoundryClient:
     def model(self) -> str:
         """Return the model name configured in settings."""
         return self._model
+
+    async def complete(self, messages: list[dict]) -> str:
+        """Direct chat completion for tool-level LLM inference (not agent delegation).
+
+        messages: list of {"role": "system"|"user"|"assistant", "content": str}
+
+        Returns the assistant's reply as a string. Returns empty JSON object
+        (``"{}"``) when chat_client is None (LOCAL_MODE or unconfigured).
+        """
+        if self._chat_client is None:
+            return "{}"
+
+        from azure.ai.inference.aio import ChatCompletionsClient  # type: ignore[import-untyped]
+        from azure.ai.inference.models import ChatRequestMessage  # type: ignore[import-untyped]
+        from azure.identity import DefaultAzureCredential  # type: ignore[import-untyped]
+
+        endpoint = f"{self._project_endpoint}/openai/deployments/{self._model}"
+        async with ChatCompletionsClient(
+            endpoint=endpoint,
+            credential=DefaultAzureCredential(),
+            credential_scopes=["https://ai.azure.com/.default"],
+        ) as client:
+            response = await client.complete(
+                messages=[
+                    ChatRequestMessage(role=m["role"], content=m["content"])
+                    for m in messages
+                ],
+            )
+        return response.choices[0].message.content or ""
