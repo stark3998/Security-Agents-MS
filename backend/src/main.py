@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from .middleware.security_headers import make_security_headers_middleware
 
@@ -144,6 +146,44 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+# ---------------------------------------------------------------------------
+# Global handler for unhandled exceptions (HTTPException already produces a
+# correct {"detail": ...} body via FastAPI's built-in handling and is not
+# touched here). Without this, an uncaught exception falls through to
+# Starlette's default plain-text 500 — no JSON body, nothing for the frontend
+# to show. The full exception + traceback is always logged server-side;
+# what's echoed back to the client is gated by environment so production
+# never leaks internals (e.g. Cosmos resource paths, library stack fragments).
+# ---------------------------------------------------------------------------
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Return a JSON 500 body for any exception not already handled.
+
+    Always logs the full exception with traceback at ERROR level. The response
+    body reveals the real exception message/type in LOCAL_MODE or any
+    non-production environment (for debugging); in production it returns a
+    generic message plus a correlation id so support can locate the matching
+    log entry without exposing internals to the client.
+    """
+    correlation_id = str(uuid.uuid4())
+    logger.error(
+        "Unhandled exception [%s] on %s %s",
+        correlation_id,
+        request.method,
+        request.url.path,
+        exc_info=exc,
+    )
+
+    if settings.LOCAL_MODE or settings.ENVIRONMENT != "production":
+        detail = f"{type(exc).__name__}: {exc}"
+    else:
+        detail = f"Internal server error. Reference: {correlation_id}"
+
+    return JSONResponse(status_code=500, content={"detail": detail})
+
 
 # ---------------------------------------------------------------------------
 # Security headers (unconditional) — CSP, anti-clickjacking, MIME sniffing,

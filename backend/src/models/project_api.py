@@ -9,9 +9,12 @@ models (used by persistence, the client factory, and every existing test), and
 those internal models are mapped *out* to these views for responses.
 
 SECRET SAFETY: responses (``*View``) never carry a secret — only
-``credential.hasSecret``. The secret travels up only inside the send-only
-``credential.clientSecret`` on :class:`DataSourceInput`, which the router hands to
-the Key Vault write path before dropping it.
+``credential.hasSecret`` plus a non-secret Key Vault *reference*
+(``credential.keyVaultName``/``credential.secretId``: a pointer, not a
+credential — reading the value still requires separate Azure RBAC). The secret
+travels up only inside the send-only ``credential.clientSecret`` on
+:class:`DataSourceInput`, which the router hands to the Key Vault write path
+before dropping it.
 
 Per-type ``config`` key mapping (nested wire key ↔ internal flat field):
 - log_analytics : ``workspaceId``                                    ↔ ``workspace_id``
@@ -25,6 +28,7 @@ Per-type ``config`` key mapping (nested wire key ↔ internal flat field):
 from __future__ import annotations
 
 from datetime import datetime
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
@@ -67,13 +71,20 @@ _CONFIG_KEYS: dict[ConnectorType, dict[str, str]] = {
 
 
 class CredentialView(_WireModel):
-    """Non-secret credential metadata returned to clients."""
+    """Non-secret credential metadata returned to clients.
+
+    ``key_vault_name``/``secret_id`` are a *pointer* to where the secret lives —
+    never the secret value. Reading the actual value still requires separate
+    Azure RBAC-gated access to the vault.
+    """
 
     mode: CredentialMode
     client_id: str | None = None
     tenant_id: str | None = None
     managed_identity_client_id: str | None = None
     has_secret: bool
+    key_vault_name: str | None = None
+    secret_id: str | None = None
 
 
 class DataSourceView(_WireModel):
@@ -171,6 +182,21 @@ def _config_view(ds: DataSource) -> dict[str, str]:
     return out
 
 
+def _key_vault_name(kv_secret_uri: str | None) -> str | None:
+    """Parse the short vault name (e.g. ``kv-entraperm-prod``) from a secret's
+    full Key Vault URI's hostname. Returns ``None`` when there's no URI, and
+    ``"local"`` (rather than crashing) for the LOCAL_MODE fake ``local://`` URI,
+    which has no real vault to parse."""
+    if not kv_secret_uri:
+        return None
+    parsed = urlparse(kv_secret_uri)
+    if parsed.scheme == "local":
+        return "local"
+    if parsed.scheme == "https" and parsed.hostname:
+        return parsed.hostname.removesuffix(".vault.azure.net")
+    return None
+
+
 def to_datasource_view(ds: DataSource) -> DataSourceView:
     """Map an internal :class:`DataSource` to a secret-free :class:`DataSourceView`."""
     return DataSourceView(
@@ -186,6 +212,8 @@ def to_datasource_view(ds: DataSource) -> DataSourceView:
             tenant_id=ds.tenant_id,
             managed_identity_client_id=ds.managed_identity_client_id,
             has_secret=ds.secret_ref is not None,
+            key_vault_name=_key_vault_name(ds.secret_ref.kv_secret_uri) if ds.secret_ref else None,
+            secret_id=ds.secret_ref.kv_secret_name if ds.secret_ref else None,
         ),
     )
 

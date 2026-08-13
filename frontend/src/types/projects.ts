@@ -31,6 +31,12 @@ export interface CredentialMeta {
   managedIdentityClientId?: string;
   /** True when a client secret is stored server-side (in Key Vault). */
   hasSecret: boolean;
+  /** Short Key Vault name the secret lives in; a reference only (never the
+   *  secret value). `null` when no secret is set. */
+  keyVaultName: string | null;
+  /** Secret identifier/name within that vault; a reference only (never the
+   *  secret value). `null` when no secret is set. */
+  secretId: string | null;
 }
 
 /** Fields common to every data source regardless of connector type. */

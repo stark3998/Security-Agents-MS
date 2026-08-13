@@ -9,6 +9,9 @@ is NEVER echoed back in any response body.
 
 from __future__ import annotations
 
+from src.models.project import ConnectorType, CredentialMode, DataSource, SecretRef
+from src.models.project_api import to_datasource_view
+
 _SECRET = "super-secret-value-should-never-leak"
 
 
@@ -413,8 +416,8 @@ def test_update_datasource_rejects_bad_defender_base(local_app_client):
     assert resp.status_code == 422
 
 
-def test_test_connection_returns_generic_message_on_failure(local_app_client):
-    """A probe failure must return a GENERIC message (no exception detail)."""
+def _seed_probe_fail_project(local_app_client) -> tuple[str, str]:
+    """Create a project with an entra_graph data source; return (pid, ds_id)."""
     created = local_app_client.post(
         "/api/projects",
         json={
@@ -431,13 +434,18 @@ def test_test_connection_returns_generic_message_on_failure(local_app_client):
             ],
         },
     ).json()
-    pid = created["id"]
-    ds_id = created["dataSources"][0]["id"]
+    return created["id"], created["dataSources"][0]["id"]
 
-    # Force the probe to raise a detailed error that must NOT reach the client.
+
+def test_test_connection_dev_mode_surfaces_real_detail(local_app_client):
+    """Outside production (LOCAL_MODE), a probe failure surfaces the real
+    exception so local/dev debugging sees the actual cause."""
+    pid, ds_id = _seed_probe_fail_project(local_app_client)
+
+    # Force the probe to raise a detailed error that dev mode SHOULD surface.
     import src.clients.graph_client as gc
 
-    secret_detail = "INTERNAL-STACK-DETAIL-should-not-leak"
+    secret_detail = "missing client secret for service_principal credential"
 
     async def _boom(*a, **k):
         raise RuntimeError(secret_detail)
@@ -455,5 +463,121 @@ def test_test_connection_returns_generic_message_on_failure(local_app_client):
     assert resp.status_code == 200
     body = resp.json()
     assert body["ok"] is False
+    assert body["message"] == f"RuntimeError: {secret_detail}"
+
+
+def test_test_connection_prod_mode_stays_generic(local_app_client):
+    """In production (LOCAL_MODE=False, ENVIRONMENT=production), a probe
+    failure must return a GENERIC message (no exception detail)."""
+    pid, ds_id = _seed_probe_fail_project(local_app_client)
+
+    import src.clients.graph_client as gc
+    from src.auth.dependencies import get_current_user
+    from src.auth.jwt_validator import UserContext
+    from src.config import get_settings
+    from src.main import app
+
+    secret_detail = "INTERNAL-STACK-DETAIL-should-not-leak"
+
+    async def _boom(*a, **k):
+        raise RuntimeError(secret_detail)
+
+    admin_user = UserContext(
+        upn="admin@contoso.com",
+        oid="00000000-0000-0000-0000-000000000001",
+        tid="tenant",
+        roles=["admin"],
+        scopes=[],
+    )
+    # Reuse the LOCAL_MODE settings' values, just flipping the two fields that
+    # gate the message detail — mirrors assert_safe_environment's semantics.
+    prod_like = get_settings().model_copy(
+        update={"LOCAL_MODE": False, "ENVIRONMENT": "production"}
+    )
+
+    orig = gc.GraphClient.get_risky_users
+    gc.GraphClient.get_risky_users = _boom  # type: ignore[assignment]
+    app.dependency_overrides[get_current_user] = lambda: admin_user
+    app.dependency_overrides[get_settings] = lambda: prod_like
+    try:
+        resp = local_app_client.post(
+            f"/api/projects/{pid}/datasources/{ds_id}/test"
+        )
+    finally:
+        gc.GraphClient.get_risky_users = orig  # type: ignore[assignment]
+        app.dependency_overrides.pop(get_current_user, None)
+        app.dependency_overrides.pop(get_settings, None)
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is False
     assert body["message"] == "Connection test failed"
     assert secret_detail not in str(body)
+
+
+# ---------------------------------------------------------------------------
+# Key Vault reference fields (credential.keyVaultName / credential.secretId) —
+# a pointer to the secret, never the secret value.
+# ---------------------------------------------------------------------------
+
+
+def _datasource(secret_ref: SecretRef | None) -> DataSource:
+    return DataSource(
+        type=ConnectorType.log_analytics,
+        display_name="LA",
+        credential_mode=CredentialMode.service_principal,
+        secret_ref=secret_ref,
+    )
+
+
+def test_datasource_view_real_vault_uri_yields_name_and_id():
+    ds = _datasource(
+        SecretRef(
+            kv_secret_name="proj-abc-123",
+            kv_secret_uri="https://kv-entraperm-prod.vault.azure.net/secrets/proj-abc-123/03ded",
+        )
+    )
+    view = to_datasource_view(ds)
+    assert view.credential.key_vault_name == "kv-entraperm-prod"
+    assert view.credential.secret_id == "proj-abc-123"
+    assert view.credential.has_secret is True
+
+
+def test_datasource_view_no_secret_yields_both_none():
+    view = to_datasource_view(_datasource(None))
+    assert view.credential.key_vault_name is None
+    assert view.credential.secret_id is None
+    assert view.credential.has_secret is False
+
+
+def test_datasource_view_local_mode_fake_uri_does_not_crash():
+    """LOCAL_MODE's InMemorySecretProvider returns a fake ``local://`` URI —
+    it must not be parsed as a real vault hostname, just handled gracefully."""
+    ds = _datasource(
+        SecretRef(kv_secret_name="proj-abc-123", kv_secret_uri="local://secrets/proj-abc-123")
+    )
+    view = to_datasource_view(ds)
+    assert view.credential.key_vault_name == "local"
+    assert view.credential.secret_id == "proj-abc-123"
+    assert view.credential.has_secret is True
+
+
+def test_datasource_view_dump_never_leaks_raw_uri_or_version_segment():
+    """Regression: the raw ``kv_secret_uri`` — and specifically its version
+    segment — must never appear in a serialised view, only the derived
+    ``keyVaultName``/``secretId`` pointer fields."""
+    version_segment = "03ded8a1b7-fake-version-segment"
+    raw_uri = f"https://kv-entraperm-prod.vault.azure.net/secrets/proj-x-y/{version_segment}"
+    ds = _datasource(SecretRef(kv_secret_name="proj-x-y", kv_secret_uri=raw_uri))
+
+    view = to_datasource_view(ds)
+    dumped_json = view.model_dump_json()
+    dumped = view.model_dump()
+
+    assert version_segment not in dumped_json
+    assert raw_uri not in dumped_json
+    assert version_segment not in str(dumped)
+    assert raw_uri not in str(dumped)
+
+    assert view.credential.key_vault_name == "kv-entraperm-prod"
+    assert view.credential.secret_id == "proj-x-y"

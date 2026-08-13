@@ -441,16 +441,25 @@ async def test_datasource(
     try:
         bundle = await factory.get_bundle(project)
         result = await _probe_connector(bundle, ds)
-    except Exception:  # noqa: BLE001 - surface probe failures as ok=False
-        # Log the full exception server-side (never the config values / secrets);
-        # return a GENERIC message so error detail is not disclosed to the client.
+    except Exception as exc:  # noqa: BLE001 - surface probe failures as ok=False
+        # Always log the full exception server-side (never the config values /
+        # secrets themselves) regardless of environment.
         logger.warning(
             "Connection test failed for project=%s datasource=%s",
             project_id,
             ds_id,
             exc_info=True,
         )
-        result = TestConnectionResult(ok=False, message="Connection test failed")
+        # Outside production, surface the real exception so local/dev debugging
+        # sees the actual cause (e.g. a missing/invalid credential). In
+        # production, keep the GENERIC message so error detail is never
+        # disclosed to the client — connection tests exercise data-source
+        # credentials directly and some SDK exceptions can echo config context.
+        if settings.LOCAL_MODE or settings.ENVIRONMENT != "production":
+            message = f"{type(exc).__name__}: {exc}"
+        else:
+            message = "Connection test failed"
+        result = TestConnectionResult(ok=False, message=message)
     finally:
         await factory.invalidate(project_id)
 

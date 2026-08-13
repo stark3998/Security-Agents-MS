@@ -6,8 +6,10 @@
 //   - "manage": edit the project and manage its data sources per connector.
 //
 // SECRET SAFETY: this component only ever renders non-secret metadata plus a
-// "secret set ✓" pill derived from `credential.hasSecret`. Secrets are entered
-// and cleared entirely inside DataSourceForm; nothing here reads or stores one.
+// "secret set ✓" pill derived from `credential.hasSecret`, alongside the Key
+// Vault name + secret id (reference-only pointers, never the secret value).
+// Secrets are entered and cleared entirely inside DataSourceForm; nothing
+// here reads or stores one.
 
 import {
   useCallback,
@@ -39,6 +41,11 @@ import type {
 
 const fieldClass =
   "w-full mt-1 rounded-lg border border-border bg-surface-2 px-2.5 py-1.5 text-sm text-fg placeholder:text-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-primary";
+
+/** Shortens a secret id for inline display; full value is available via title. */
+function truncateSecretId(id: string): string {
+  return id.length > 16 ? `${id.slice(0, 9)}...${id.slice(-4)}` : id;
+}
 
 export type DrawerMode = "create" | "manage";
 
@@ -470,6 +477,17 @@ function DataSourceRow({ projectId, dataSource, onEdit }: DataSourceRowProps) {
               ? "Service principal"
               : "Managed identity"}
           </p>
+          {hasSecret &&
+            dataSource.credential.keyVaultName &&
+            dataSource.credential.secretId && (
+              <p
+                className="mt-0.5 truncate text-[10px] text-muted"
+                title={`${dataSource.credential.keyVaultName} · ${dataSource.credential.secretId}`}
+              >
+                {dataSource.credential.keyVaultName} ·{" "}
+                {truncateSecretId(dataSource.credential.secretId)}
+              </p>
+            )}
         </div>
 
         {/* Row actions */}
