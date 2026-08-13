@@ -7,14 +7,15 @@ import { RightPanel } from "./RightPanel";
 import { ThemeToggle } from "./ThemeToggle";
 import { ChatPanel } from "../chat/ChatPanel";
 import { DocsPage } from "../docs/DocsPage";
+import { ProfilePage } from "../profile/ProfilePage";
 import { ProjectSwitcher } from "../projects/ProjectSwitcher";
 import { ProjectDrawer, type DrawerMode } from "../projects/ProjectDrawer";
-import { BookIcon, RocketIcon, ShieldIcon } from "../ui/icons";
+import { BookIcon, RocketIcon, ShieldIcon, UserIcon } from "../ui/icons";
 import { useSSE } from "../../hooks/useSSE";
 import { useTracker } from "../../hooks/useTracker";
 import { useProject } from "../../context/ProjectProvider";
 
-type View = "chat" | "docs";
+type View = "chat" | "docs" | "profile";
 
 export function AppShell() {
   const { messages, workflowTrace, isStreaming, error, sendMessage, clearChat, retry } =
@@ -33,6 +34,8 @@ export function AppShell() {
       if (next === "chat") window.history.replaceState(null, "", window.location.pathname);
       return next;
     });
+
+  const toggleProfile = () => setView((v) => (v === "profile" ? "chat" : "profile"));
 
   // Config drawer state: closed, creating, or managing a specific project.
   const [drawer, setDrawer] = useState<{
@@ -93,6 +96,21 @@ export function AppShell() {
             <BookIcon width={15} height={15} />
             {view === "docs" ? "Back to app" : "Docs"}
           </m.button>
+          <m.button
+            type="button"
+            whileHover={{ y: -1 }}
+            whileTap={{ scale: 0.96 }}
+            onClick={() => toggleProfile()}
+            aria-pressed={view === "profile"}
+            className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+              view === "profile"
+                ? "border-primary/50 bg-primary/12 text-primary-chip"
+                : "border-border bg-surface-2 text-muted hover:border-primary/50 hover:text-fg"
+            }`}
+          >
+            <UserIcon width={15} height={15} />
+            {view === "profile" ? "Back to app" : "Profile"}
+          </m.button>
           <ThemeToggle />
           <m.button
             type="button"
@@ -111,6 +129,10 @@ export function AppShell() {
       {view === "docs" ? (
         <div className="flex w-full flex-1 overflow-hidden">
           <DocsPage />
+        </div>
+      ) : view === "profile" ? (
+        <div className="flex w-full flex-1 overflow-y-auto">
+          <ProfilePage />
         </div>
       ) : (
         <div className="flex w-full flex-1 overflow-hidden">
