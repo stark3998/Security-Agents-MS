@@ -4,6 +4,8 @@ This document covers each of the seven agents in detail: their purpose, register
 
 The v2 fleet adds two specialist agents — **AIRuntimeAgent** (AI-runtime threat detection) and **CorrelationAgent** (cross-signal correlation) — alongside the original Orchestrator, Triage, ThreatIntel, Remediation, and Quality agents (plus a neutral **ManagerAgent** used to moderate the GroupChat and Magentic orchestrations). Both new specialists run deterministic rule tools that emit MITRE ATLAS / OWASP LLM / NIST AI RMF / IR-playbook tags which must be preserved verbatim downstream. See [detections.md](detections.md) for the rule catalog.
 
+The v3 expansion adds the **HuntAgent** — a hypothesis-driven threat hunting service that runs as a standalone SSE endpoint (`POST /api/hunt/start`) outside the Agent Framework. It owns AITD-010 through AITD-017 (identity and cloud-control detections) and adds an LLM-driven iterative hunt loop: generate hypothesis → collect evidence via detection tools → evaluate verdict → pivot or conclude.
+
 > Agents are built on the Microsoft Agent Framework via `FoundryChatClient.as_agent(...)`.
 > For the framework capability reference (tools, orchestrations, workflows, MCP,
 > A2A, middleware, memory, HITL, observability, etc.) see
@@ -264,6 +266,145 @@ A Markdown findings table — `Rule | Signals Fused | Entity | Severity | MITRE 
 ### Handoff Conditions
 
 Returns the correlated findings to the Orchestrator, which passes them to ThreatIntelAgent for enrichment, then RemediationAgent and QualityAgent.
+
+---
+
+## HuntAgent
+
+**Prompt file:** `backend/src/prompts/hunt.md`
+
+**Purpose:** Hypothesis-driven, adaptive threat hunting across identity and cloud-control signals. Unlike the other agents, HuntAgent does NOT run inside the Agent Framework — it is driven by a standalone `HuntRunner` service (`backend/src/services/hunt_runner.py`) exposed via a dedicated SSE endpoint (`POST /api/hunt/start`). It owns AITD-010 through AITD-017.
+
+> **Note:** The Orchestrator's `run_threat_hunt` tool (Magentic orchestration) is a separate capability for open-ended LLM-driven hunts within the chat flow. HuntAgent / HuntRunner is the structured, hypothesis-driven hunting surface accessible from the Threat Hunt panel in the UI.
+
+### Architecture
+
+```
+POST /api/hunt/start  { "objective": "..." }
+  -> HuntRunner.run(objective)          # async generator of typed events
+       for iteration in range(1, 6):
+         1. generate_hypothesis(objective, history_json)
+                -> LLM (FoundryClient.complete) or LOCAL_MODE fixture
+                -> { hypothesis, signals_to_query, rationale }
+         2. For each signal in signals_to_query:
+                -> TOOL_REGISTRY[signal]()        # detection or correlation tool
+                -> emit tool_called / tool_result / tool_error events
+         3. evaluate_hypothesis(hypothesis, combined_evidence)
+                -> LLM or LOCAL_MODE fixture
+                -> { verdict, confidence, pivot_to, summary }
+         4. Extract IOCs (IPs, emails, model names) from evidence text (regex)
+         5. If verdict confirmed/high: break
+            If pivot_to set: update objective, continue
+       conclude_hunt(session_json)
+                -> LLM or LOCAL_MODE fixture -> Markdown report
+  <- SSE stream of typed JSON events
+```
+
+### SSE Event Sequence
+
+Per iteration: `hypothesis_generated` → `tool_called` → `tool_result` (or `tool_error`) → `hypothesis_evaluated` → `ioc_discovered` (×n)
+
+Framed by `hunt_start` at the beginning and `hunt_concluded` at the end.
+
+| Event type | Key fields |
+|---|---|
+| `hunt_start` | `session_id`, `objective`, `timestamp` |
+| `hypothesis_generated` | `iteration`, `hypothesis`, `signals_to_query`, `rationale` |
+| `tool_called` | `iteration`, `tool` |
+| `tool_result` | `iteration`, `tool`, `finding_count`, `severity`, `summary` |
+| `tool_error` | `iteration`, `tool`, `message` |
+| `hypothesis_evaluated` | `iteration`, `verdict`, `confidence`, `pivot_to`, `summary` |
+| `ioc_discovered` | `ioc_type` (ip/email/model), `value`, `context` |
+| `hunt_concluded` | `total_iterations`, `findings_count`, `ioc_count`, `report_markdown` |
+| `error` | `message` |
+
+### Registered Tools
+
+**Reasoning tools** (drive the loop, in `backend/src/tools/hunt_tools.py`):
+
+| Tool | What it does |
+|---|---|
+| `generate_hypothesis(objective, history_json)` | Asks the LLM for the next testable hypothesis + signals to query; returns JSON `{hypothesis, signals_to_query, rationale}`. Falls back to rotation of pre-defined tool sets when LOCAL_MODE or no Foundry client. |
+| `evaluate_hypothesis(hypothesis, evidence)` | Asks the LLM to assess whether collected evidence supports the hypothesis; returns JSON `{verdict, confidence, pivot_to, summary}`. |
+| `conclude_hunt(session_json)` | Produces a Markdown hunt report with Executive Summary, Hypothesis Chain table, Confirmed Findings, IOCs, and Recommended Actions (all marked REQUIRES HUMAN APPROVAL). |
+
+**Detection tools** (signal gathering, in `backend/src/tools/hunt_detection_tools.py`):
+
+| Tool | Rule | Signals |
+|---|---|---|
+| `detect_service_principal_anomaly` | AITD-010 | AuditLogs |
+| `detect_oauth_consent_phishing` | AITD-011 | AuditLogs + AzureDiagnostics |
+| `detect_token_replay_impossible_travel` | AITD-012 | SigninLogs |
+| `detect_bulk_export_anomaly` | AITD-013 | AzureDiagnostics |
+| `detect_sensitive_prompt_exfil` | AITD-014 | AppGenAIContent |
+| `detect_ai_resource_provisioning_anomaly` | AITD-015 | AuditLogs |
+| `detect_subscription_privilege_escalation` | AITD-016 | AuditLogs |
+| `detect_model_registry_manipulation` | AITD-017 | AuditLogs |
+
+All correlation tools (AITD-004..009) are also registered in the `TOOL_REGISTRY` so a generated hypothesis can call them:
+
+| Tool | Rule |
+|---|---|
+| `correlate_anomalous_source_ip` | AITD-004 |
+| `correlate_compromised_account` | AITD-007 |
+| `correlate_app_telemetry_defender` | AITD-008 |
+| `correlate_threat_intel_ip` | AITD-009 |
+| `detect_prompt_injection` | AITD-001 |
+| `detect_content_safety_burst` | AITD-002 |
+| `detect_rate_limit_cost_abuse` | AITD-003 |
+| `detect_coordinated_prompt_attack` | AITD-005 |
+| `detect_malicious_ai_model` | AITD-006 |
+
+**Catalog tools** (discovery, in `backend/src/tools/catalog_tools.py`):
+
+| Tool | What it returns |
+|---|---|
+| `list_detection_patterns()` | Full AITD catalog as a Markdown table (all 17 rules with tier, agent, signals, MITRE tags, severity, IR playbook) |
+| `get_coverage_by_technique(technique_id)` | All rules covering a given MITRE ATLAS / ATT&CK / OWASP LLM ID |
+
+### Decision Logic
+
+From `hunt.md`:
+
+1. Call `generate_hypothesis` with the objective and prior hypothesis history.
+2. Run the relevant signal tools (`detect_*`, `correlate_*`) returned in `signals_to_query`.
+3. Call `evaluate_hypothesis` with the collected evidence.
+4. If verdict is `confirmed` or `denied` with High confidence, or after 5 iterations: call `conclude_hunt` and emit the final report.
+5. If verdict is `partial` or `insufficient`, or confidence is Low/Medium: use `pivot_to` as the next objective and repeat.
+
+### Tagging Discipline
+
+- MITRE ATLAS / ATT&CK / OWASP LLM / NIST AI RMF tags from tool output are preserved verbatim — never invented.
+- All recommended actions are marked `"— REQUIRES HUMAN APPROVAL"`.
+- Maximum 5 hypothesis iterations per hunt session.
+- IOCs discovered (IPs, emails, model names) are tracked across all iterations via regex extraction.
+
+### Output Format
+
+Produces a `hunt_concluded` SSE event carrying a Markdown report:
+
+```markdown
+## Hunt Report — {title}
+
+**Objective:** {objective}
+
+### Executive Summary
+...
+
+### Hypothesis Chain
+| # | Hypothesis | Verdict | Confidence |
+|---|---|---|---|
+
+### Confirmed Findings
+- AITD-NNN: ...
+
+### IOCs Discovered
+| Type | Value |
+|---|---|
+
+### Recommended Actions — REQUIRES HUMAN APPROVAL
+1. ...
+```
 
 ---
 

@@ -337,6 +337,54 @@ Key rotation is handled by treating a kid-miss as a cache invalidation signal an
 
 ---
 
+## Threat Hunt Flow
+
+The Threat Hunt Panel uses a **separate SSE endpoint** (`POST /api/hunt/start`) that
+is independent of the Agent Framework chat flow. It is served by
+`backend/src/routers/hunt.py` and driven by `HuntRunner` in
+`backend/src/services/hunt_runner.py`.
+
+```
+Browser (ThreatHuntPanel.tsx)
+  |
+  |  POST /api/hunt/start  { "objective": "..." }
+  |  <-- text/event-stream SSE: typed JSON events (hunt_start / hypothesis_generated /
+  |      tool_called / tool_result / tool_error / hypothesis_evaluated / ioc_discovered /
+  |      hunt_concluded / error)
+  v
+FastAPI: POST /api/hunt/start  (hunt.py)
+  -> HuntRunner().run(objective)        # async generator — up to 5 iterations
+       iteration:
+         1. generate_hypothesis(objective, history_json)
+              -> FoundryClient.complete() [or LOCAL_MODE fixture]
+              -> { hypothesis, signals_to_query: [tool_name, ...], rationale }
+         2. for tool_name in signals_to_query:
+              -> TOOL_REGISTRY[tool_name]()
+                   LogAnalyticsClient.query(kql, timespan)   [same client as other agents]
+                   DefenderClient (for correlation tools)
+              -> _parse_tool_result(markdown) -> (finding_count, severity)
+              -> yield tool_called, tool_result (or tool_error) events
+         3. evaluate_hypothesis(hypothesis, combined_evidence)
+              -> FoundryClient.complete() [or LOCAL_MODE fixture]
+              -> { verdict, confidence, pivot_to, summary }
+         4. extract IOCs from evidence text (IP regex, email regex, model name regex)
+            -> yield ioc_discovered events
+         5. if verdict confirmed or pivot_to: adjust objective or break
+       conclude_hunt(session_json)
+              -> FoundryClient.complete() [or LOCAL_MODE fixture]
+              -> Markdown report
+       yield hunt_concluded
+```
+
+**Key design differences from the chat/agent flow:**
+
+- No Agent Framework — `HuntRunner` calls tool functions directly with no LLM tool-use scaffolding.
+- The LLM is used only for reasoning (hypothesis generation, evidence evaluation, report generation), not for tool dispatch. `signals_to_query` is resolved against a static `TOOL_REGISTRY` dict.
+- Works fully in `LOCAL_MODE` — `generate_hypothesis`, `evaluate_hypothesis`, and `conclude_hunt` all have canned fixtures; detection tools use the same table-aware Log Analytics fixtures as other tools.
+- The frontend (`ThreatHuntPanel.tsx`) manages its own SSE stream and renders each event in real time without sharing state with the chat panel.
+
+---
+
 ## CORS Policy
 
 CORS middleware is only added in `LOCAL_MODE`:

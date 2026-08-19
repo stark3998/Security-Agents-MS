@@ -1,17 +1,17 @@
 # Detection Catalog
 
-This document is the central reference for the v2 multi-signal correlation and
-AI-runtime threat detections (rule IDs `AITD-001` through `AITD-009`). It maps the
-internal control **A_14** ("AI Threat Detection & Alerting") to the concrete rule
-tools shipped by the AIRuntimeAgent and CorrelationAgent, documents every signal
-each rule fuses, and records the graceful-degradation contract for projected
-preview tables.
+This document is the central reference for the v2 multi-signal correlation,
+AI-runtime, and hypothesis-driven threat hunt detections (rule IDs `AITD-001`
+through `AITD-017`). It maps the internal control **A_14** ("AI Threat Detection &
+Alerting") to the concrete rule tools shipped by the AIRuntimeAgent,
+CorrelationAgent, and HuntAgent, documents every signal each rule fuses, and
+records the graceful-degradation contract for projected preview tables.
 
 Each rule tool runs single-table KQL per signal and correlates, counts, and
 thresholds in Python, so behaviour is identical in `LOCAL_MODE` (table-aware
 fixtures) and against a real workspace. Every detection emits a uniform
-[`CorrelationFinding`](#finding-schema) carrying MITRE ATLAS, OWASP LLM, and NIST
-AI RMF tags that downstream agents preserve verbatim.
+[`CorrelationFinding`](#finding-schema) carrying MITRE ATLAS / ATT&CK, OWASP LLM,
+and NIST AI RMF tags that downstream agents preserve verbatim.
 
 For where the signals come from (clients, tables, scopes), see
 [data-sources.md](data-sources.md). For the agents that own these tools, see
@@ -19,9 +19,13 @@ For where the signals come from (clients, tables, scopes), see
 
 ---
 
-## The 9 Detections
+## The 17 Detections
 
-| Rule ID | Title | Agent | Signals Fused | Window | Threshold | MITRE ATLAS | OWASP LLM | NIST AI RMF | IR Playbook | GA? |
+Tiers:
+- **Tier 2** — Deterministic multi-signal rules run by AIRuntimeAgent and CorrelationAgent (AITD-001..009)
+- **Tier 3** — Identity and cloud-control rules driven by HuntAgent (AITD-010..017)
+
+| Rule ID | Title | Agent | Signals Fused | Window | Threshold | MITRE | OWASP LLM | NIST AI RMF | IR Playbook | GA? |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | AITD-001 | Prompt Injection / Jailbreak | AIRuntime | AppGenAIContent + ASimAgentEventLogs* + Defender SecurityAlert | 10m | >=3 | AML.T0051, AML.T0054 | LLM01 | MEASURE 2.6, MANAGE 4.1 | Prompt Injection | Partial* |
 | AITD-002 | Content Safety Burst | AIRuntime | AzureDiagnostics(4xx) + AppGenAIContent + ASimAgentEventLogs* | 1h | >=3 | — | LLM01, LLM02 | MEASURE 2.7 | Data Leakage | Partial* |
@@ -32,12 +36,22 @@ For where the signals come from (clients, tables, scopes), see
 | AITD-007 | Compromised Account | Correlation | AzureDiagnostics/AppGenAI failures + ASimAgentEventLogs* + SigninLogs failed sign-ins | 1h | AI failure AND >=3 failed sign-ins | — | LLM06 | MANAGE 4.1 | Agent Hijacking | Partial* |
 | AITD-008 | App Telemetry x Defender | Correlation | AppGenAIContent + AppTraces + Defender SecurityAlert | 1h | entity in both | (from alert) | — | MEASURE 2.6, MANAGE 4.1 | Multi | Yes |
 | AITD-009 | Threat Intel IP Correlation | Correlation | ThreatIntelIndicators + AzureDiagnostics + AppTraces | 14d | any TI IP | AML.T0024 | — | MEASURE 2.7, MANAGE 2.1 | Model Access Control | Yes |
+| AITD-010 | Service Principal Anomaly — New AI Resource Access | HuntAgent | AuditLogs | 7d baseline | new SP | T1098.001 | — | MANAGE 2.1 | Service Principal Abuse | Yes |
+| AITD-011 | OAuth Consent Phishing — AI Access Post-Consent | HuntAgent | AuditLogs + AzureDiagnostics | 30m | consent + AI access | T1566, T1528 | — | MANAGE 2.1 | OAuth Abuse | Yes |
+| AITD-012 | Token Replay / Impossible Travel | HuntAgent | SigninLogs | 30m | different countries | T1550.001 | — | MANAGE 4.1 | Token Theft | Yes |
+| AITD-013 | Bulk Export Anomaly via AI Endpoint | HuntAgent | AzureDiagnostics | per window | >=5 requests + HTTP 200 | T1530, T1567 | — | MANAGE 2.1 | Data Exfiltration | Yes |
+| AITD-014 | Sensitive Prompt Exfiltration | HuntAgent | AppGenAIContent | per window | >=2 PII prompts | T1048 | LLM02 | MANAGE 2.1 | Data Leakage | Yes |
+| AITD-015 | AI Resource Provisioning by Unapproved Principal | HuntAgent | AuditLogs | 7d baseline | new provisioner | T1578 | — | MANAGE 2.1 | Cloud Resource Abuse | Yes |
+| AITD-016 | Subscription Privilege Escalation on AI Resource Group | HuntAgent | AuditLogs | per window | any | T1098, T1078.004 | — | MANAGE 2.1 | Privilege Escalation | Yes |
+| AITD-017 | Model Registry Manipulation by Unapproved Principal | HuntAgent | AuditLogs | per window | any | T1195, T1578.002 | — | MANAGE 2.1 | Supply Chain | Yes |
 
 `*` marks rules with one signal arm sourced from a projected/preview table that is
 not yet GA. Those arms degrade gracefully: the arm is skipped, the finding is
 marked degraded, confidence is capped at Medium, and a caveat is surfaced — the
 detection still fires on its GA signals. See
 [Projected / Preview Tables](#projected--preview-tables-not-ga).
+
+AITD-001..009 use **MITRE ATLAS** IDs (`AML.T*`). AITD-010..017 use **MITRE ATT&CK** IDs (`T*`) because they target identity and cloud infrastructure (not AI-specific adversarial ML techniques).
 
 ---
 
@@ -145,6 +159,91 @@ detection still fires on its GA signals. See
 
 ---
 
+### AITD-010 — Service Principal Anomaly — New AI Resource Access
+
+- **Tool:** `detect_service_principal_anomaly` (HuntAgent)
+- **Fuses:** `AuditLogs` filtered for `ServicePrincipalManagement` operations
+  targeting `Microsoft.CognitiveServices` or `Microsoft.MachineLearningServices`
+  resource types.
+- **Threshold:** fires on any service principal accessing AI resources that is
+  not present in the approved baseline set (approximating a 7-day known-good
+  baseline). One finding per new principal.
+- **Degrade behaviour:** single GA signal — no preview dependency.
+
+### AITD-011 — OAuth Consent Phishing — AI Access Post-Consent
+
+- **Tool:** `detect_oauth_consent_phishing` (HuntAgent)
+- **Fuses:** `AuditLogs` (consent-to-application events) cross-referenced with
+  `AzureDiagnostics` (Cognitive Services access by the same principal).
+- **Threshold:** fires when a principal consents to an application and then
+  accesses an Azure AI endpoint within 30 minutes. One finding per principal.
+- **Degrade behaviour:** both arms are GA — no preview dependency.
+
+### AITD-012 — Token Replay / Impossible Travel
+
+- **Tool:** `detect_token_replay_impossible_travel` (HuntAgent)
+- **Fuses:** `SigninLogs` — consecutive sign-in attempts for the same user from
+  different countries within 30 minutes (physically impossible legitimate travel).
+  Checks all attempts, not just successful ones, to catch attackers cycling
+  stolen tokens against locked accounts.
+- **Threshold:** any user with sign-ins from two distinct countries within a
+  30-minute window. One finding per user.
+- **Degrade behaviour:** single GA signal — no preview dependency.
+
+### AITD-013 — Bulk Export Anomaly via AI Endpoint
+
+- **Tool:** `detect_bulk_export_anomaly` (HuntAgent)
+- **Fuses:** `AzureDiagnostics` (Cognitive Services) — groups requests by
+  caller IP, flags callers with 5 or more total requests where at least one
+  returned HTTP 200 (indicating successful bulk retrieval).
+- **Threshold:** `>= 5` requests from a single caller IP with at least one
+  HTTP 200 response. One finding per abusive caller (sorted by volume descending).
+- **Degrade behaviour:** single GA signal — no preview dependency.
+
+### AITD-014 — Sensitive Prompt Exfiltration
+
+- **Tool:** `detect_sensitive_prompt_exfil` (HuntAgent)
+- **Fuses:** `AppGenAIContent` — inspects `PromptText` for PII patterns (email
+  addresses, SSN-like patterns) and PII keywords (`social security`, `credit card`,
+  `passport`, `date of birth`) or explicit export/dump language (`output all`,
+  `dump`, `export`, `print all records`).
+- **Threshold:** fires when `>= 2` prompts match any PII or exfiltration pattern
+  within the window.
+- **Degrade behaviour:** single GA signal — no preview dependency.
+
+### AITD-015 — AI Resource Provisioning by Unapproved Principal
+
+- **Tool:** `detect_ai_resource_provisioning_anomaly` (HuntAgent)
+- **Fuses:** `AuditLogs` — write operations on `Microsoft.CognitiveServices` or
+  `Microsoft.MachineLearningServices` resource types by principals outside the
+  approved provisioning set.
+- **Threshold:** fires on any write operation by an unapproved principal (7-day
+  approved baseline). One finding per new provisioner.
+- **Degrade behaviour:** single GA signal — no preview dependency.
+
+### AITD-016 — Subscription Privilege Escalation on AI Resource Group
+
+- **Tool:** `detect_subscription_privilege_escalation` (HuntAgent)
+- **Fuses:** `AuditLogs` — role assignment write operations
+  (`Microsoft.Authorization/roleAssignments/write`) where the resource group name
+  contains `ai`, `genai`, `ml`, or `cognitive`, or where the role assignment
+  targets Owner / Contributor.
+- **Threshold:** fires on any matching role assignment. One finding per principal.
+- **Degrade behaviour:** single GA signal — no preview dependency.
+
+### AITD-017 — Model Registry Manipulation by Unapproved Principal
+
+- **Tool:** `detect_model_registry_manipulation` (HuntAgent)
+- **Fuses:** `AuditLogs` — write operations on
+  `Microsoft.MachineLearningServices/registries` by principals outside the
+  approved ML principal set. Supply-chain threat: an unapproved upload could
+  introduce a backdoored model artifact.
+- **Threshold:** fires on any write by an unapproved principal (threshold 1).
+  Severity is **Critical**. One finding per principal.
+- **Degrade behaviour:** single GA signal — no preview dependency.
+
+---
+
 ## Projected / Preview Tables (not GA)
 
 Three tables are projected/preview signal sources that are **not yet GA**. They
@@ -218,7 +317,9 @@ allow-lists (`upn`, `ip`, `sha256`, `status`, `generic`).
 The technique and control IDs used across these detections, with canonical
 sources.
 
-### MITRE ATLAS techniques
+### MITRE ATLAS techniques (AITD-001..009)
+
+AITD-001..009 target adversarial ML and AI-runtime threats and use MITRE ATLAS IDs.
 
 | ID | Used by |
 | --- | --- |
@@ -231,12 +332,33 @@ sources.
 
 Reference: <https://atlas.mitre.org>
 
+### MITRE ATT&CK techniques (AITD-010..017)
+
+AITD-010..017 target identity and cloud infrastructure abuse and use MITRE ATT&CK IDs.
+
+| ID | Used by |
+| --- | --- |
+| T1048 | AITD-014 |
+| T1078.004 | AITD-016 |
+| T1098 | AITD-016 |
+| T1098.001 | AITD-010 |
+| T1195 | AITD-017 |
+| T1528 | AITD-011 |
+| T1530 | AITD-013 |
+| T1550.001 | AITD-012 |
+| T1566 | AITD-011 |
+| T1567 | AITD-013 |
+| T1578 | AITD-015 |
+| T1578.002 | AITD-017 |
+
+Reference: <https://attack.mitre.org>
+
 ### OWASP LLM Top 10 (2025)
 
 | ID | Used by |
 | --- | --- |
 | LLM01 | AITD-001, AITD-002, AITD-005 |
-| LLM02 | AITD-002 |
+| LLM02 | AITD-002, AITD-014 |
 | LLM05 | AITD-006 |
 | LLM06 | AITD-007 |
 
@@ -249,7 +371,7 @@ Reference: <https://genai.owasp.org/llm-top-10/>
 | MAP 1.1 | AITD-006 |
 | MEASURE 2.6 | AITD-001, AITD-005, AITD-008 |
 | MEASURE 2.7 | AITD-002, AITD-004, AITD-009 |
-| MANAGE 2.1 | AITD-003, AITD-009 |
-| MANAGE 4.1 | AITD-001, AITD-006, AITD-007, AITD-008 |
+| MANAGE 2.1 | AITD-003, AITD-009, AITD-010, AITD-011, AITD-013, AITD-014, AITD-015, AITD-016, AITD-017 |
+| MANAGE 4.1 | AITD-001, AITD-006, AITD-007, AITD-008, AITD-012 |
 
 Reference: <https://www.nist.gov/itl/ai-risk-management-framework>

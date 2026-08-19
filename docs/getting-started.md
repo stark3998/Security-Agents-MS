@@ -85,6 +85,35 @@ event: done
 data: {"response": "## Executive Summary\n\n..."}
 ```
 
+### Verify the Threat Hunt SSE Endpoint
+
+The hunt endpoint is separate from the chat endpoint and does not require authentication in LOCAL_MODE:
+
+```bash
+curl -N -X POST http://localhost:8000/api/hunt/start \
+  -H "Content-Type: application/json" \
+  -d '{"objective": "look for lateral movement from a compromised service principal"}'
+```
+
+Expected output (multiple events streamed in sequence):
+```
+data: {"type": "hunt_start", "session_id": "...", "objective": "...", "timestamp": "..."}
+
+data: {"type": "hypothesis_generated", "iteration": 1, "hypothesis": "...", "signals_to_query": ["detect_prompt_injection", "correlate_threat_intel_ip", "detect_service_principal_anomaly"], "rationale": "..."}
+
+data: {"type": "tool_called", "iteration": 1, "tool": "detect_prompt_injection"}
+
+data: {"type": "tool_result", "iteration": 1, "tool": "detect_prompt_injection", "finding_count": 1, "severity": "High", "summary": "..."}
+
+data: {"type": "hypothesis_evaluated", "iteration": 1, "verdict": "confirmed", "confidence": "High", "pivot_to": "...", "summary": "..."}
+
+data: {"type": "ioc_discovered", "ioc_type": "ip", "value": "203.0.113.42", "context": "Seen in iteration 1 evidence"}
+
+data: {"type": "hunt_concluded", "total_iterations": 1, "findings_count": 1, "ioc_count": 1, "report_markdown": "## Hunt Report..."}
+```
+
+The hunt panel in the UI (`http://localhost:5173`) provides a visual interface for the same endpoint.
+
 ---
 
 ## Azure Setup (Live Mode)

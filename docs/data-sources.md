@@ -218,24 +218,30 @@ SecurityAlert
 | limit 50
 ```
 
-### AI-Runtime & Correlation Tables
+### AI-Runtime, Correlation & Hunt Detection Tables
 
-The v2 detections query additional Log Analytics tables beyond `SigninLogs` and
+The v2/v3 detections query additional Log Analytics tables beyond `SigninLogs` and
 `SecurityAlert`. These are GA tables produced by Azure AI / API Management /
-Application Insights diagnostic settings and threat-intel ingestion.
+Application Insights diagnostic settings, threat-intel ingestion, and Entra ID
+diagnostic routing.
 
 | Table | Source | Key Columns | Used By |
 |---|---|---|---|
-| `AppGenAIContent` | App Insights GenAI telemetry | `UserId`, `AgentName`, `ServiceName`, `DeploymentName`, `PromptHash`, `PromptText`, `ContentSafetyFlag`, `ContentSafetySeverity`, `ClientIP`, `SessionId` | AITD-001, AITD-002, AITD-005, AITD-007, AITD-008 |
-| `AzureDiagnostics` | Cognitive Services / Azure OpenAI resource logs | `httpStatusCode_d`, `resultCode_s`, `statusReason`, `properties_s`, `CallerIPAddress`, `identity_claim_upn_s`, `Resource`, `ResourceProvider` | AITD-002, AITD-003, AITD-004, AITD-007, AITD-009 |
+| `AppGenAIContent` | App Insights GenAI telemetry | `UserId`, `AgentName`, `ServiceName`, `DeploymentName`, `PromptHash`, `PromptText`, `ContentSafetyFlag`, `ContentSafetySeverity`, `ClientIP`, `SessionId` | AITD-001, AITD-002, AITD-005, AITD-007, AITD-008, AITD-014 |
+| `AzureDiagnostics` | Cognitive Services / Azure OpenAI resource logs | `httpStatusCode_d`, `resultCode_s`, `statusReason`, `properties_s`, `CallerIPAddress`, `identity_claim_upn_s`, `Resource`, `ResourceProvider` | AITD-002, AITD-003, AITD-004, AITD-007, AITD-009, AITD-011, AITD-013 |
 | `ApiManagementGatewayLogs` | API Management gateway | `ApiId`, `OperationId`, `CallerIpAddress`, `ResponseCode`, `BackendResponseCode`, `Url` | AITD-003 |
 | `AppTraces` | Application Insights traces | `Message`, `SeverityLevel`, `AppRoleName`, `UserId`, `SessionId`, `PromptHash`, `ClientIP` | AITD-008, AITD-009 |
 | `ThreatIntelIndicators` | Threat-intel ingestion (e.g. Defender TI) | `ObservableType`, `ObservableValue`, `ConfidenceScore`, `ThreatType`, `IsActive`, `SourceSystem`, `ValidUntil` | AITD-009 (and the ThreatIntelAgent reader) |
+| `AuditLogs` | Entra ID audit log diagnostic routing | `TimeGenerated`, `OperationName`, `Category`, `InitiatedBy_User_UserPrincipalName`, `TargetResources`, `ResourceGroup`, `ResourceType` | AITD-010, AITD-011, AITD-015, AITD-016, AITD-017 |
 
 All detection KQL is hardcoded single-table templates: each rule queries one table
 per signal arm with a fixed `project` + `limit`, and correlation happens in Python.
 See [detections.md](detections.md) for the per-rule signal map and
 [security.md](security.md) for the KQL guard model.
+
+> `AuditLogs` requires Entra ID diagnostic settings to route audit events to your
+> Log Analytics workspace (see Workspace Setup below). The HuntAgent rules that
+> query `AuditLogs` will return empty results if this routing is not configured.
 
 ### Projected / Preview Tables (not GA)
 

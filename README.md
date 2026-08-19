@@ -4,7 +4,9 @@ A purpose-built Microsoft security agentic solution running entirely on Azure. A
 
 The v2 expansion adds **multi-signal correlation** and **AI-runtime threat detection**: two new specialist agents fuse identity, AI runtime telemetry, Defender XDR alerts, and threat intelligence into nine MITRE ATLAS / OWASP LLM tagged detections (`AITD-001`–`AITD-009`). These cover prompt injection, content-safety abuse, AI cost/rate abuse, coordinated prompt attacks, malicious models, anomalous AI source IPs, compromised accounts, app-telemetry × Defender confirmation, and threat-intel IP matches.
 
-The system supports the original four identity detection scenarios — Impossible Travel, Brute Force, MFA Fatigue, and Suspicious Admin Actions — plus the nine AI-runtime / correlation detections, and can be extended with additional agents and data sources. Every remediation recommendation is read-only and explicitly marked "REQUIRES HUMAN APPROVAL." No action is ever taken against a live environment automatically.
+The v3 expansion adds **hypothesis-driven threat hunting**: a standalone HuntAgent (`POST /api/hunt/start`) runs an iterative generate-hypothesis → collect-evidence → evaluate-verdict loop, owns eight new MITRE ATT&CK–tagged detections (`AITD-010`–`AITD-017`) targeting identity and cloud-control abuse, and streams a structured audit trail as SSE to a dedicated Threat Hunt panel in the UI. A profile page gives authenticated users a decoded view of their Entra ID token, roles, and session metadata.
+
+The system supports the original four identity detection scenarios — Impossible Travel, Brute Force, MFA Fatigue, and Suspicious Admin Actions — plus the 17 AI-runtime / correlation / hunt detections, and can be extended with additional agents and data sources. Every remediation recommendation is read-only and explicitly marked "REQUIRES HUMAN APPROVAL." No action is ever taken against a live environment automatically.
 
 ---
 
@@ -84,11 +86,15 @@ FastAPI backend  (Python 3.12, async)
   |  (* preview tables are projected/not-GA and degrade gracefully)
   |
   +-- SSE streaming (async-native)
-       async for update in orchestrator_agent.run(msg, stream=True) -> translate Content -> SSE
+  |    async for update in orchestrator_agent.run(msg, stream=True) -> translate Content -> SSE
+  |
+  +-- POST /api/hunt/start  (separate SSE endpoint — no Agent Framework)
+       HuntRunner.run(objective) -> generate_hypothesis -> tool calls -> evaluate -> ioc extraction -> conclude_hunt
+       Stream: hunt_start / hypothesis_generated / tool_called / tool_result / hypothesis_evaluated / ioc_discovered / hunt_concluded
 ```
 
 ```
-Frontend layout (3-column)
+Frontend layout
 +--------------------+---------------------------+----------------------+
 |  Date-Specific     |                           |  Active Tracker      |
 |  Searches          |   Chat Panel              |                      |
@@ -97,11 +103,27 @@ Frontend layout (3-column)
 |  Investigations    |                           |                      |
 |                    |   User msgs right-aligned |  ID / Value          |
 |  Agent Workflow    |   Agent msgs left-aligned |                      |
-|  Trace (live SSE)  |   Agent msgs left-aligned |  [Add to Tracker]    |
+|  Trace (live SSE)  |                           |  [Add to Tracker]    |
 |                    |                           |                      |
 |  [Clear]           |   [Input — disabled       |  Pinned items        |
 |                    |    while streaming]       |  (click to hunt)     |
 +--------------------+---------------------------+----------------------+
+
+Threat Hunt Panel (full-screen, replaces chat when active):
++-------------------------------------------+------------------+
+|  Hunt Objective input  [ Start Hunt ]      |  IOC Sidebar     |
+|  Status: Hunting... / Complete             |  IP: 203.0.x.x   |
+|                                            |  email@...       |
+|  #1 Hypothesis (collapsible rationale)     |  model-name      |
+|    detect_prompt_injection  1 finding High |                  |
+|    correlate_threat_intel_ip  0 findings   |                  |
+|    Verdict: confirmed · High confidence    |                  |
+|                                            |                  |
+|  Hunt Conclusion (Markdown report)         |                  |
++-------------------------------------------+------------------+
+
+Profile Page: decoded Entra ID token, user roles, and session metadata
+(LOCAL_MODE shows a placeholder — no MSAL session to decode)
 ```
 
 ---
@@ -122,6 +144,7 @@ Frontend layout (3-column)
 | ThreatIntelAgent  | Enriches triage findings with threat intelligence                       | `get_risky_users_summary`, `get_threat_intel_indicators`, `list_open_incidents`, `query_threat_intel_indicators_table`             | Markdown table with additional columns: Risk Score\| TI Match \| Confidence \| Priority |
 | RemediationAgent  | Produces read-only remediation recommendations                          | None (pure LLM reasoning)                                                                                                                | Numbered list per finding, three tiers: containment / short-term / hardening            |
 | QualityAgent      | Deduplicates, corrects verdicts, adds confidence scores                 | None (pure LLM reasoning)                                                                                                                | Polished final Markdown report                                                          |
+| HuntAgent         | Hypothesis-driven threat hunting over identity and cloud-control signals; owns AITD-010..017. Runs as a standalone SSE service (`POST /api/hunt/start`) outside the Agent Framework. | `generate_hypothesis`, `evaluate_hypothesis`, `conclude_hunt` (reasoning) + 8 identity/cloud detection tools (AITD-010..017) + all correlation/AI-runtime tools | SSE stream of structured events; final `hunt_concluded` event carries a Markdown hunt report |
 
 ---
 
@@ -161,7 +184,7 @@ Frontend layout (3-column)
 
 ### AI-runtime & correlation detections (AIRuntimeAgent / CorrelationAgent)
 
-The nine `AITD-*` detections are catalogued in full in
+The first nine `AITD-*` detections are catalogued in full in
 [docs/detections.md](docs/detections.md). Summary:
 
 | Rule ID | Title | Agent | Signals Fused | MITRE ATLAS | OWASP LLM |
@@ -178,6 +201,21 @@ The nine `AITD-*` detections are catalogued in full in
 
 `*` marks a signal arm sourced from a projected/preview table (not GA) that
 degrades gracefully — see [docs/detections.md](docs/detections.md).
+
+### Threat hunt detections (HuntAgent — AITD-010..017)
+
+Run by HuntAgent via `POST /api/hunt/start`. These rules fire during hypothesis-driven hunt iterations:
+
+| Rule ID | Title | Signals | MITRE ATT&CK |
+| --- | --- | --- | --- |
+| AITD-010 | Service Principal Anomaly — New AI Resource Access | AuditLogs | T1098.001 |
+| AITD-011 | OAuth Consent Phishing — AI Access Post-Consent | AuditLogs + AzureDiagnostics | T1566, T1528 |
+| AITD-012 | Token Replay / Impossible Travel | SigninLogs | T1550.001 |
+| AITD-013 | Bulk Export Anomaly via AI Endpoint | AzureDiagnostics | T1530, T1567 |
+| AITD-014 | Sensitive Prompt Exfiltration | AppGenAIContent | T1048 |
+| AITD-015 | AI Resource Provisioning by Unapproved Principal | AuditLogs | T1578 |
+| AITD-016 | Subscription Privilege Escalation on AI Resource Group | AuditLogs | T1098, T1078.004 |
+| AITD-017 | Model Registry Manipulation by Unapproved Principal | AuditLogs | T1195, T1578.002 |
 
 ---
 
@@ -245,10 +283,10 @@ secops-fleet/
 ├── docker-compose.yml         # Local dev: backend :8000, frontend :5173
 ├── README.md                  # This file
 ├── docs/
-│   ├── architecture.md        # Request lifecycle, SSE bridge, JWT flow, correlation flow
-│   ├── agents.md              # Per-agent reference + how to add agents
+│   ├── architecture.md        # Request lifecycle, SSE bridge, JWT flow, correlation flow, hunt flow
+│   ├── agents.md              # Per-agent reference (incl. HuntAgent) + how to add agents
 │   ├── data-sources.md        # Graph, Log Analytics, Sentinel, Defender XDR, LOCAL_MODE
-│   ├── detections.md          # AITD-001..009 catalog, finding schema, standard refs
+│   ├── detections.md          # AITD-001..017 catalog, finding schema, standard refs
 │   ├── getting-started.md     # Azure setup + local dev walkthrough
 │   └── security.md            # Auth, KQL injection, AI-runtime threat model, secrets, RBAC
 ├── backend/
@@ -270,6 +308,8 @@ secops-fleet/
 │   │   │   ├── graph_client.py        # GraphServiceClient wrapper
 │   │   │   ├── log_analytics_client.py # LogsQueryClient wrapper (table-aware fixtures)
 │   │   │   └── sentinel_client.py     # httpx-based ARM REST client
+│   │   ├── models/
+│   │   │   └── hunt.py        # HuntSession, HypothesisRecord dataclasses
 │   │   ├── prompts/
 │   │   │   ├── orchestrator.md
 │   │   │   ├── triage.md
@@ -277,9 +317,13 @@ secops-fleet/
 │   │   │   ├── correlation.md
 │   │   │   ├── threat_intel.md
 │   │   │   ├── remediation.md
-│   │   │   └── quality.md
+│   │   │   ├── quality.md
+│   │   │   └── hunt.md        # HuntAgent system prompt
 │   │   ├── routers/
-│   │   │   └── chat.py        # POST /api/chat, GET /api/health
+│   │   │   ├── chat.py        # POST /api/chat, GET /api/health
+│   │   │   └── hunt.py        # POST /api/hunt/start (SSE)
+│   │   ├── services/
+│   │   │   └── hunt_runner.py # Iterative hypothesis-driven hunt loop
 │   │   ├── streaming/
 │   │   │   ├── sse_router.py  # stream_agent_run(), fixture stream
 │   │   │   ├── fixtures.py    # keyword-selectable LOCAL_MODE SSE scenarios
@@ -290,6 +334,9 @@ secops-fleet/
 │   │       ├── sentinel_tools.py      # Tool functions for Sentinel client
 │   │       ├── ai_runtime_tools.py    # AITD-001/002/003/005/006 detect_* tools + enhancers
 │   │       ├── correlation_tools.py   # AITD-004/007/008/009 correlate_* tools
+│   │       ├── hunt_tools.py          # generate_hypothesis, evaluate_hypothesis, conclude_hunt
+│   │       ├── hunt_detection_tools.py # AITD-010..017 identity/cloud detection rules
+│   │       ├── catalog_tools.py       # list_detection_patterns, get_coverage_by_technique
 │   │       └── formatting.py          # CorrelationFinding schema + format_findings + _sanitize_literal
 │   └── tests/
 │       ├── conftest.py        # RSA key fixtures, local/prod settings, mock clients
@@ -300,6 +347,8 @@ secops-fleet/
 │       ├── test_correlation_tools.py  # Correlation correlate_* tools
 │       ├── test_defender_client.py    # Defender XDR client + fixtures
 │       ├── test_log_analytics_tables.py # table-aware fixtures + preview gating
+│       ├── test_hunt_tools.py         # hunt_tools reasoning functions
+│       ├── test_hunt_runner.py        # HuntRunner integration tests
 │       └── test_registry.py           # 7-agent fleet registration
 └── frontend/
     ├── Dockerfile
@@ -308,7 +357,8 @@ secops-fleet/
         ├── App.tsx
         ├── main.tsx
         ├── api/
-        │   └── chatApi.ts         # fetch + Bearer token + ReadableStream
+        │   ├── chatApi.ts         # fetch + Bearer token + ReadableStream
+        │   └── errorHandler.ts    # ApiError class + handleApiResponse
         ├── auth/
         │   ├── authProvider.tsx   # MsalProvider wrapper, LOCAL_MODE detection
         │   ├── msalConfig.ts      # MSAL configuration
@@ -316,13 +366,20 @@ secops-fleet/
         ├── components/
         │   ├── chat/              # ChatPanel (welcome chips), InputBar, MessageBubble
         │   ├── layout/            # AppShell, LeftSidebar, RightPanel
+        │   ├── profile/           # ProfilePage, MsalProfilePage, TokenCard, jwt.ts
         │   ├── sidebar/           # DateSearch, TargetedInvestigation, AIThreatHunt, WorkflowTrace
-        │   └── tracker/           # ActiveTracker
+        │   ├── tracker/           # ActiveTracker
+        │   ├── ThreatHuntPanel.tsx # Hypothesis-driven hunt UI (SSE consumer)
+        │   └── ui/
+        │       └── ErrorToast.tsx  # Global error toast notifications
+        ├── context/
+        │   └── ErrorContext.tsx    # React error context + useErrorToast hook
         ├── hooks/
         │   ├── useSSE.ts          # Stream consumer, state management
         │   └── useTracker.ts      # Pinned items state
         └── types/
-            └── events.ts          # SSEEventType, Message, TraceStep, TrackedItem
+            ├── events.ts          # SSEEventType, Message, TraceStep, TrackedItem
+            └── huntEvents.ts      # HuntEvent union type, HuntVerdict
 ```
 
 ---
@@ -334,6 +391,6 @@ secops-fleet/
 | [docs/architecture.md](docs/architecture.md)       | Full request lifecycle, SSE bridge internals, JWT validation flow, CORS, thread lifecycle, correlation flow |
 | [docs/agents.md](docs/agents.md)                   | Per-agent reference, prompt engineering notes, how to add a new agent                     |
 | [docs/data-sources.md](docs/data-sources.md)       | Graph API, Log Analytics, Sentinel, Defender XDR setup and usage; LOCAL_MODE fixture data |
-| [docs/detections.md](docs/detections.md)           | AITD-001..009 catalog, per-rule reference, preview-table degradation, finding schema, MITRE ATLAS / OWASP LLM / NIST AI RMF refs |
+| [docs/detections.md](docs/detections.md)           | AITD-001..017 catalog, per-rule reference, preview-table degradation, finding schema, MITRE ATLAS + ATT&CK / OWASP LLM / NIST AI RMF refs |
 | [docs/getting-started.md](docs/getting-started.md) | Prerequisites, Azure setup steps, local dev, testing, common issues                       |
 | [docs/security.md](docs/security.md)               | Auth architecture, JWT validation, AI-runtime threat model, KQL injection prevention, least privilege, roadmap |
