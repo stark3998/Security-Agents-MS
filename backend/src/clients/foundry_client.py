@@ -56,26 +56,40 @@ class FoundryClient:
 
         messages: list of {"role": "system"|"user"|"assistant", "content": str}
 
-        Returns the assistant's reply as a string. Returns empty JSON object
-        (``"{}"``) when chat_client is None (LOCAL_MODE or unconfigured).
+        Returns the assistant's reply as a string, or ``""`` on failure so
+        callers can use ``result or fallback`` safely.
         """
         if self._chat_client is None:
-            return "{}"
+            return ""
 
-        from azure.ai.inference.aio import ChatCompletionsClient  # type: ignore[import-untyped]
-        from azure.ai.inference.models import ChatRequestMessage  # type: ignore[import-untyped]
-        from azure.identity import DefaultAzureCredential  # type: ignore[import-untyped]
-
-        endpoint = f"{self._project_endpoint}/openai/deployments/{self._model}"
-        async with ChatCompletionsClient(
-            endpoint=endpoint,
-            credential=DefaultAzureCredential(),
-            credential_scopes=["https://ai.azure.com/.default"],
-        ) as client:
-            response = await client.complete(
-                messages=[
-                    ChatRequestMessage(role=m["role"], content=m["content"])
-                    for m in messages
-                ],
+        try:
+            from azure.ai.inference.models import (  # type: ignore[import-untyped]
+                AssistantMessage,
+                SystemMessage,
+                UserMessage,
             )
-        return response.choices[0].message.content or ""
+            from azure.ai.projects.aio import AIProjectClient  # type: ignore[import-untyped]
+            from azure.identity.aio import DefaultAzureCredential  # type: ignore[import-untyped]
+
+            def _make_msg(m: dict):
+                role, content = m["role"], m["content"]
+                if role == "system":
+                    return SystemMessage(content=content)
+                if role == "user":
+                    return UserMessage(content=content)
+                return AssistantMessage(content=content)
+
+            async with DefaultAzureCredential() as credential:
+                async with AIProjectClient(
+                    endpoint=self._project_endpoint,
+                    credential=credential,
+                ) as project_client:
+                    chat = project_client.inference.get_chat_completions_client()
+                    response = await chat.complete(
+                        model=self._model,
+                        messages=[_make_msg(m) for m in messages],
+                    )
+            return response.choices[0].message.content or ""
+        except Exception:
+            logger.warning("foundry_client.complete() failed; returning empty", exc_info=True)
+            return ""

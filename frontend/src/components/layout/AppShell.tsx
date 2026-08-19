@@ -10,12 +10,13 @@ import { DocsPage } from "../docs/DocsPage";
 import { ProfilePage } from "../profile/ProfilePage";
 import { ProjectSwitcher } from "../projects/ProjectSwitcher";
 import { ProjectDrawer, type DrawerMode } from "../projects/ProjectDrawer";
-import { BookIcon, RocketIcon, ShieldIcon, UserIcon } from "../ui/icons";
+import { BookIcon, RocketIcon, ShieldIcon, TargetIcon, UserIcon } from "../ui/icons";
+import { ThreatHuntPanel } from "../ThreatHuntPanel";
 import { useSSE } from "../../hooks/useSSE";
 import { useTracker } from "../../hooks/useTracker";
 import { useProject } from "../../context/ProjectProvider";
 
-type View = "chat" | "docs" | "profile";
+type View = "chat" | "docs" | "profile" | "hunt";
 
 export function AppShell() {
   const { messages, workflowTrace, isStreaming, error, sendMessage, clearChat, retry } =
@@ -36,6 +37,7 @@ export function AppShell() {
     });
 
   const toggleProfile = () => setView((v) => (v === "profile" ? "chat" : "profile"));
+  const toggleHunt = () => setView((v) => (v === "hunt" ? "chat" : "hunt"));
 
   // Config drawer state: closed, creating, or managing a specific project.
   const [drawer, setDrawer] = useState<{
@@ -111,6 +113,21 @@ export function AppShell() {
             <UserIcon width={15} height={15} />
             {view === "profile" ? "Back to app" : "Profile"}
           </m.button>
+          <m.button
+            type="button"
+            whileHover={{ y: -1 }}
+            whileTap={{ scale: 0.96 }}
+            onClick={toggleHunt}
+            aria-pressed={view === "hunt"}
+            className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-sm font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
+              view === "hunt"
+                ? "border-primary/50 bg-primary/12 text-primary-chip"
+                : "border-border bg-surface-2 text-muted hover:border-primary/50 hover:text-fg"
+            }`}
+          >
+            <TargetIcon width={15} height={15} />
+            {view === "hunt" ? "Back to app" : "Threat Hunt"}
+          </m.button>
           <ThemeToggle />
           <m.button
             type="button"
@@ -126,7 +143,11 @@ export function AppShell() {
       </header>
 
       {/* Body */}
-      {view === "docs" ? (
+      {view === "hunt" ? (
+        <div className="flex w-full flex-1 overflow-hidden">
+          <ThreatHuntPanel />
+        </div>
+      ) : view === "docs" ? (
         <div className="flex w-full flex-1 overflow-hidden">
           <DocsPage />
         </div>

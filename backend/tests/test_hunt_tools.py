@@ -49,22 +49,18 @@ async def test_generate_hypothesis_with_prior_history():
 
 
 @pytest.mark.asyncio
-async def test_generate_hypothesis_canned_signals_are_valid_tables():
+async def test_generate_hypothesis_signals_are_tool_names():
+    """signals_to_query must contain tool function names (not KQL table names)
+    so HuntRunner can dispatch them via TOOL_REGISTRY."""
+    from src.services.hunt_runner import TOOL_REGISTRY
+
     result = await generate_hypothesis("test objective")
     data = json.loads(result)
-    valid_tables = {
-        "AppGenAIContent",
-        "AzureDiagnostics",
-        "ApiManagementGatewayLogs",
-        "SigninLogs",
-        "SecurityAlert",
-        "AppTraces",
-        "ThreatIntelIndicators",
-        "AuditLogs",
-        "ASimAgentEventLogs",
-    }
     for signal in data["signals_to_query"]:
-        assert signal in valid_tables, f"Unknown signal table: {signal}"
+        assert signal in TOOL_REGISTRY, (
+            f"Signal {signal!r} is not a registered tool name. "
+            "signals_to_query must use TOOL_REGISTRY keys."
+        )
 
 
 # ---------------------------------------------------------------------------

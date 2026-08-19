@@ -1,5 +1,6 @@
 fastapi>=0.115.0
 azure-ai-inference>=1.0.0b9
+azure-ai-projects>=1.0.0b4
 uvicorn[standard]>=0.32.0
 pydantic-settings>=2.6.0
 agent-framework>=1.12.0

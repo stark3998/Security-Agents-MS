@@ -34,7 +34,11 @@ _CANNED_HYPOTHESIS = json.dumps(
             "Threat actor carol@contoso.com is abusing Azure AI credentials from attacker "
             "IP 203.0.113.42 to exfiltrate data via prompt injection across multiple AI agents"
         ),
-        "signals_to_query": ["AppGenAIContent", "SigninLogs", "AzureDiagnostics"],
+        "signals_to_query": [
+            "detect_prompt_injection",
+            "correlate_threat_intel_ip",
+            "detect_service_principal_anomaly",
+        ],
         "rationale": (
             "Multiple failed sign-ins from a threat-intel-confirmed IP correlate with "
             "jailbreak attempts across 3 AI services, suggesting a coordinated "
@@ -42,6 +46,33 @@ _CANNED_HYPOTHESIS = json.dumps(
         ),
     }
 )
+
+# Tool name sequences cycled across iterations when LLM inference is unavailable
+_FALLBACK_TOOL_SETS: list[list[str]] = [
+    ["detect_prompt_injection", "correlate_threat_intel_ip", "detect_service_principal_anomaly"],
+    ["detect_bulk_export_anomaly", "detect_sensitive_prompt_exfil", "detect_content_safety_burst"],
+    ["detect_oauth_consent_phishing", "correlate_compromised_account", "detect_model_registry_manipulation"],
+    ["detect_rate_limit_cost_abuse", "detect_coordinated_prompt_attack", "correlate_app_telemetry_defender"],
+    ["detect_token_replay_impossible_travel", "detect_malicious_ai_model", "detect_ai_resource_provisioning_anomaly"],
+]
+
+
+def _objective_fallback_hypothesis(objective: str, history_json: str) -> str:
+    """Return a minimal objective-aware hypothesis dict when the LLM is unavailable."""
+    try:
+        history: list = json.loads(history_json)
+    except (json.JSONDecodeError, ValueError):
+        history = []
+    idx = len(history) % len(_FALLBACK_TOOL_SETS)
+    return json.dumps(
+        {
+            "hypothesis": f"Investigating potential threat activity related to: {objective}",
+            "signals_to_query": _FALLBACK_TOOL_SETS[idx],
+            "rationale": (
+                f"Running detection sweep (iteration {len(history) + 1}) for objective: {objective}"
+            ),
+        }
+    )
 
 _CANNED_EVALUATION = json.dumps(
     {
@@ -130,12 +161,21 @@ async def generate_hypothesis(objective: str, history_json: str = "[]") -> str:
     ASimAgentEventLogs.
     """
     if _local_mode or _foundry_client is None:
-        return _CANNED_HYPOTHESIS
+        return _objective_fallback_hypothesis(objective, history_json)
 
     system = (
         "You are a SOC threat hunting analyst. Given a hunt objective and prior "
         "hypotheses, generate the next testable hypothesis. Return valid JSON only: "
-        '{"hypothesis": str, "signals_to_query": [str], "rationale": str}'
+        '{"hypothesis": str, "signals_to_query": [str], "rationale": str}\n\n'
+        "signals_to_query must be function names from this list: "
+        "detect_prompt_injection, detect_content_safety_burst, detect_rate_limit_cost_abuse, "
+        "detect_coordinated_prompt_attack, detect_malicious_ai_model, "
+        "detect_service_principal_anomaly, detect_oauth_consent_phishing, "
+        "detect_token_replay_impossible_travel, detect_bulk_export_anomaly, "
+        "detect_sensitive_prompt_exfil, detect_ai_resource_provisioning_anomaly, "
+        "detect_subscription_privilege_escalation, detect_model_registry_manipulation, "
+        "correlate_anomalous_source_ip, correlate_compromised_account, "
+        "correlate_app_telemetry_defender, correlate_threat_intel_ip"
     )
     user = (
         f"Objective: {objective}\n\n"
@@ -145,7 +185,7 @@ async def generate_hypothesis(objective: str, history_json: str = "[]") -> str:
     result = await _foundry_client.complete(  # type: ignore[union-attr]
         [{"role": "system", "content": system}, {"role": "user", "content": user}]
     )
-    return result
+    return result or _objective_fallback_hypothesis(objective, history_json)
 
 
 async def evaluate_hypothesis(hypothesis: str, evidence: str) -> str:
@@ -179,7 +219,7 @@ async def evaluate_hypothesis(hypothesis: str, evidence: str) -> str:
     result = await _foundry_client.complete(  # type: ignore[union-attr]
         [{"role": "system", "content": system}, {"role": "user", "content": user}]
     )
-    return result
+    return result or _CANNED_EVALUATION
 
 
 async def conclude_hunt(session_json: str) -> str:
@@ -212,4 +252,4 @@ async def conclude_hunt(session_json: str) -> str:
     result = await _foundry_client.complete(  # type: ignore[union-attr]
         [{"role": "system", "content": system}, {"role": "user", "content": user}]
     )
-    return result
+    return result or _CANNED_REPORT_TEMPLATE.format(objective=objective)

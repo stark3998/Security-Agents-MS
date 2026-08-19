@@ -1,6 +1,7 @@
 // src/api/chatApi.ts
 
 import { authHeaders } from "./token";
+import { handleApiResponse } from "./errorHandler";
 
 export interface ChatPayload {
   message: string;
@@ -24,7 +25,7 @@ export async function sendChatMessage(
     body: JSON.stringify(payload),
   });
 
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  await handleApiResponse(response);
   if (!response.body) throw new Error("No response body");
 
   return response.body;

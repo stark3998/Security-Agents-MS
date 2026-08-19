@@ -68,6 +68,7 @@ async def stream_agent_run(
                     yield f"event: {event.type}\ndata: {json.dumps(event.payload)}\n\n"
         except Exception as exc:  # surface a clean stream end on failure
             logger.error("Agent run error: %s", exc, exc_info=True)
+            yield f"event: error\ndata: {json.dumps({'message': str(exc)})}\n\n"
 
         yield f"event: done\ndata: {json.dumps({'response': ''.join(full_text)})}\n\n"
     finally:

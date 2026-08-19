@@ -35,6 +35,7 @@ from .persistence.secrets import (
 from .routers import chat as chat_module
 from .routers import projects as projects_module
 from .routers.chat import router as chat_router
+from .routers.hunt import router as hunt_router
 from .routers.projects import router as projects_router
 from .tools.ai_runtime_tools import init_ai_runtime_tools
 from .tools.correlation_tools import init_correlation_tools
@@ -190,7 +191,14 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     else:
         detail = f"Internal server error. Reference: {correlation_id}"
 
-    return JSONResponse(status_code=500, content={"detail": detail})
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": detail,
+            "error_type": type(exc).__name__,
+            "correlation_id": correlation_id,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -237,4 +245,5 @@ app.dependency_overrides[projects_module.get_factory] = lambda: client_factory
 # ---------------------------------------------------------------------------
 
 app.include_router(chat_router, prefix="/api", tags=["chat"])
+app.include_router(hunt_router, prefix="/api", tags=["hunt"])
 app.include_router(projects_router, prefix="/api", tags=["projects"])
